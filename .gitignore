@@ -1,0 +1,7 @@
+# build output
+/gate64
+/dist/
+*.test
+*.out
+# python
+__pycache__/

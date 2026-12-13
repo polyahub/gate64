@@ -1,0 +1,312 @@
+// Copyright 2026 polyahub
+// SPDX-License-Identifier: Apache-2.0
+
+// Package config parses gate64's configuration file.
+//
+// The format is one "key = value" per line; blank lines and lines starting
+// with '#' are ignored. List values are separated by spaces or commas.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/polyahub/gate64/internal/nat64"
+	"github.com/polyahub/gate64/internal/netcfg"
+)
+
+// Config is the gateway configuration.
+type Config struct {
+	// NAT64
+	TunName           string
+	TunMTU            int
+	Prefix            netip.Prefix
+	Pool4             netip.Prefix
+	Addr4             netip.Addr // translator IPv4 address; default: first address of Pool4
+	Addr6             netip.Addr // translator IPv6 address; default: Prefix + Addr4
+	FragMTU6          int
+	AllowPrivateIPv4  bool
+	DenyIPv4          []netip.Prefix
+	MappingReuseAfter time.Duration
+	ICMPRate          int
+
+	// Kernel / firewall
+	WANInterface string
+	MSSClamp     bool
+	NftTable     string
+
+	// Admin backend
+	AdminListen  string
+	AdminTLSCert string
+	AdminTLSKey  string
+	StateDir     string
+
+	// DNS64
+	DNS64Listen   []string
+	DNS64Upstream []string
+}
+
+// Default returns the default configuration.
+func Default() *Config {
+	return &Config{
+		TunName:           "nat64",
+		TunMTU:            1500,
+		Prefix:            nat64.WellKnownPrefix,
+		Pool4:             netip.MustParsePrefix("198.18.0.0/16"),
+		FragMTU6:          1280,
+		MappingReuseAfter: 121 * time.Hour,
+		ICMPRate:          100,
+		MSSClamp:          true,
+		NftTable:          "gate64",
+		AdminListen:       "127.0.0.1:8064",
+		StateDir:          "/var/lib/gate64",
+	}
+}
+
+// Load reads and validates a configuration file. A missing file yields the
+// defaults only if path is empty.
+func Load(path string) (*Config, error) {
+	c := Default()
+	if path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if err := c.parse(f); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	if err := c.finish(); err != nil {
+		if path != "" {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// Parse reads configuration from r (for tests).
+func Parse(r io.Reader) (*Config, error) {
+	c := Default()
+	if err := c.parse(r); err != nil {
+		return nil, err
+	}
+	if err := c.finish(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+}
+
+func parseBool(v string) (bool, error) {
+	switch strings.ToLower(v) {
+	case "1", "yes", "true", "on":
+		return true, nil
+	case "0", "no", "false", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean %q", v)
+}
+
+func (c *Config) parse(r io.Reader) error {
+	sc := bufio.NewScanner(r)
+	seen := map[string]bool{}
+	for line := 1; sc.Scan(); line++ {
+		s := strings.TrimSpace(sc.Text())
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(s, "=")
+		if !ok {
+			return fmt.Errorf("line %d: expected key = value", line)
+		}
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		if seen[k] {
+			return fmt.Errorf("line %d: %s set twice", line, k)
+		}
+		seen[k] = true
+		if err := c.set(k, v); err != nil {
+			return fmt.Errorf("line %d: %s: %w", line, k, err)
+		}
+	}
+	return sc.Err()
+}
+
+func (c *Config) set(k, v string) error {
+	var err error
+	switch k {
+	case "tun_name":
+		c.TunName = v
+	case "tun_mtu":
+		c.TunMTU, err = strconv.Atoi(v)
+	case "prefix":
+		c.Prefix, err = netip.ParsePrefix(v)
+	case "pool4":
+		c.Pool4, err = netip.ParsePrefix(v)
+	case "ipv4_addr":
+		if v != "" {
+			c.Addr4, err = netip.ParseAddr(v)
+		}
+	case "ipv6_addr":
+		if v != "" {
+			c.Addr6, err = netip.ParseAddr(v)
+		}
+	case "ipv6_frag_mtu":
+		c.FragMTU6, err = strconv.Atoi(v)
+	case "allow_private_ipv4":
+		c.AllowPrivateIPv4, err = parseBool(v)
+	case "deny_ipv4":
+		c.DenyIPv4 = nil
+		for _, s := range splitList(v) {
+			p, perr := netip.ParsePrefix(s)
+			if perr != nil {
+				a, aerr := netip.ParseAddr(s)
+				if aerr != nil {
+					return perr
+				}
+				p = netip.PrefixFrom(a, a.BitLen())
+			}
+			c.DenyIPv4 = append(c.DenyIPv4, p.Masked())
+		}
+	case "mapping_reuse_after":
+		c.MappingReuseAfter, err = time.ParseDuration(v)
+	case "icmp_rate":
+		c.ICMPRate, err = strconv.Atoi(v)
+	case "wan_interface":
+		c.WANInterface = v
+	case "mss_clamp":
+		c.MSSClamp, err = parseBool(v)
+	case "nft_table":
+		c.NftTable = v
+	case "admin_listen":
+		c.AdminListen = v
+	case "admin_tls_cert":
+		c.AdminTLSCert = v
+	case "admin_tls_key":
+		c.AdminTLSKey = v
+	case "state_dir":
+		c.StateDir = v
+	case "dns64_listen":
+		c.DNS64Listen = splitList(v)
+	case "dns64_upstream":
+		c.DNS64Upstream = splitList(v)
+	default:
+		return errors.New("unknown option")
+	}
+	return err
+}
+
+// finish applies derived defaults and validates the configuration.
+func (c *Config) finish() error {
+	if !netcfg.ValidIfName(c.TunName) {
+		return fmt.Errorf("tun_name: invalid interface name %q", c.TunName)
+	}
+	if c.TunMTU < 1280 || c.TunMTU > 65535 {
+		return fmt.Errorf("tun_mtu: %d is out of range (1280-65535)", c.TunMTU)
+	}
+	if err := nat64.ValidatePrefix(c.Prefix); err != nil {
+		return fmt.Errorf("prefix: %w", err)
+	}
+	if !c.Pool4.IsValid() || !c.Pool4.Addr().Is4() || c.Pool4.Bits() < 8 || c.Pool4.Bits() > 30 {
+		return fmt.Errorf("pool4: %v must be an IPv4 prefix between /8 and /30", c.Pool4)
+	}
+	if c.Pool4 != c.Pool4.Masked() {
+		return fmt.Errorf("pool4: %v has host bits set (use %v)", c.Pool4, c.Pool4.Masked())
+	}
+	if nat64.IsReserved4(c.Pool4.Addr()) {
+		return fmt.Errorf("pool4: %v overlaps reserved IPv4 space", c.Pool4)
+	}
+	if !c.Addr4.IsValid() {
+		c.Addr4 = c.Pool4.Addr().Next()
+	}
+	if !c.Pool4.Contains(c.Addr4) || c.Addr4 == c.Pool4.Addr() {
+		return fmt.Errorf("ipv4_addr: %v must be a host address inside pool4 %v", c.Addr4, c.Pool4)
+	}
+	if !c.Addr6.IsValid() {
+		c.Addr6 = nat64.Embed(c.Prefix, c.Addr4)
+	}
+	if !c.Addr6.Is6() || c.Addr6.Is4In6() {
+		return fmt.Errorf("ipv6_addr: %v is not an IPv6 address", c.Addr6)
+	}
+	if c.FragMTU6 < 1280 || c.FragMTU6 > 65535 {
+		return fmt.Errorf("ipv6_frag_mtu: %d is out of range (1280-65535)", c.FragMTU6)
+	}
+	if c.MappingReuseAfter < time.Minute {
+		return fmt.Errorf("mapping_reuse_after: %v is too short", c.MappingReuseAfter)
+	}
+	if c.ICMPRate < 1 {
+		return fmt.Errorf("icmp_rate: must be positive")
+	}
+	if c.WANInterface != "" && !netcfg.ValidIfName(c.WANInterface) {
+		return fmt.Errorf("wan_interface: invalid interface name %q", c.WANInterface)
+	}
+	if !netcfg.ValidIfName(c.NftTable) {
+		return fmt.Errorf("nft_table: invalid name %q", c.NftTable)
+	}
+	if c.AdminListen != "" {
+		if _, _, err := net.SplitHostPort(c.AdminListen); err != nil {
+			return fmt.Errorf("admin_listen: %w", err)
+		}
+	}
+	if (c.AdminTLSCert == "") != (c.AdminTLSKey == "") {
+		return errors.New("admin_tls_cert and admin_tls_key must be set together")
+	}
+	if c.StateDir == "" || !filepath.IsAbs(c.StateDir) {
+		return fmt.Errorf("state_dir: %q must be an absolute path", c.StateDir)
+	}
+	port := 0
+	for _, l := range c.DNS64Listen {
+		host, p, err := net.SplitHostPort(l)
+		if err != nil {
+			return fmt.Errorf("dns64_listen: %w", err)
+		}
+		if host != "" {
+			if a, err := netip.ParseAddr(host); err != nil || !a.Is6() || a.Is4In6() {
+				return fmt.Errorf("dns64_listen: %q is not an IPv6 address (DNS64 serves IPv6 clients)", host)
+			}
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("dns64_listen: invalid port in %q", l)
+		}
+		if port != 0 && n != port {
+			return errors.New("dns64_listen: all addresses must use the same port")
+		}
+		port = n
+	}
+	for i, u := range c.DNS64Upstream {
+		if _, _, err := net.SplitHostPort(u); err != nil {
+			// Accept a bare address and default to port 53.
+			if a, aerr := netip.ParseAddr(u); aerr == nil {
+				c.DNS64Upstream[i] = netip.AddrPortFrom(a, 53).String()
+				continue
+			}
+			return fmt.Errorf("dns64_upstream: %w", err)
+		}
+	}
+	return nil
+}
+
+// DNS64Port returns the port DNS64 listens on, or 0 if it is disabled.
+func (c *Config) DNS64Port() int {
+	for _, l := range c.DNS64Listen {
+		if _, p, err := net.SplitHostPort(l); err == nil {
+			n, _ := strconv.Atoi(p)
+			return n
+		}
+	}
+	return 0
+}
