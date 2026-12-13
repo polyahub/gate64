@@ -127,23 +127,37 @@ func network(base, addr string) string {
 // Start opens the listeners.
 func (s *Server) Start() error {
 	for _, addr := range s.cfg.Listen {
-		pc, err := net.ListenPacket(network("udp", addr), addr)
+		pc, ln, err := listen(addr)
 		if err != nil {
 			s.Close()
 			return err
 		}
 		s.udp = append(s.udp, pc)
-		ln, err := net.Listen(network("tcp", addr), addr)
-		if err != nil {
-			s.Close()
-			return err
-		}
 		s.tcp = append(s.tcp, ln)
 		s.wg.Add(2)
 		go s.serveUDP(pc)
 		go s.serveTCP(ln)
 	}
 	return nil
+}
+
+// listen opens UDP and TCP on addr, with TCP on the same port as UDP also
+// when the port is chosen by the kernel (port 0).
+func listen(addr string) (net.PacketConn, net.Listener, error) {
+	for attempt := 1; ; attempt++ {
+		pc, err := net.ListenPacket(network("udp", addr), addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		ln, err := net.Listen(network("tcp", addr), pc.LocalAddr().String())
+		if err == nil {
+			return pc, ln, nil
+		}
+		pc.Close()
+		if _, port, _ := net.SplitHostPort(addr); port != "0" || attempt == 5 {
+			return nil, nil, err
+		}
+	}
 }
 
 // Addrs returns the bound UDP addresses (useful with port 0).
@@ -380,6 +394,15 @@ func (s *Server) exchangeOne(up string, q []byte, useTCP bool) ([]byte, error) {
 		resp = r
 	}
 	binary.BigEndian.PutUint16(resp, clientID)
+	// Give the question back in the client's spelling: upstreams may change
+	// the case of names, and clients using 0x20 randomization check it. The
+	// question names matched, and a question name cannot be compressed, so
+	// both occupy the same bytes.
+	if m, err := parseQuery(q); err == nil {
+		if end, err := skipName(resp, headerLen); err == nil && end+4 == m.qEnd {
+			copy(resp[headerLen:m.qEnd], q[headerLen:m.qEnd])
+		}
+	}
 	return resp, nil
 }
 
