@@ -41,6 +41,7 @@ admin_listen = [::]:9000
 state_dir = /tmp/gate64
 dns64_listen = [2001:db8::1]:53 [2001:db8::2]:53
 dns64_upstream = 8.8.8.8, 1.1.1.1:53
+dns64_exclude = ::/0, 2001:db8::1
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +57,9 @@ dns64_upstream = 8.8.8.8, 1.1.1.1:53
 	}
 	if c.DNS64Upstream[0] != "8.8.8.8:53" || c.DNS64Upstream[1] != "1.1.1.1:53" {
 		t.Errorf("upstreams %v", c.DNS64Upstream)
+	}
+	if len(c.DNS64Exclude) != 2 || c.DNS64Exclude[0] != netip.MustParsePrefix("::/0") || c.DNS64Exclude[1] != netip.MustParsePrefix("2001:db8::1/128") {
+		t.Errorf("dns64_exclude = %v", c.DNS64Exclude)
 	}
 	if c.Addr6 != netip.MustParseAddr("2001:db8:64::10.200.0.1") {
 		t.Errorf("Addr6 = %s", c.Addr6)
@@ -75,11 +79,14 @@ func TestInvalid(t *testing.T) {
 		"admin_listen = nonsense",
 		"state_dir = relative",
 		"dns64_listen = 0.0.0.0:53",
+		"dns64_exclude = 10.0.0.0/8",
+		"dns64_exclude = 2001:db8::/129",
 		"dns64_listen = [::1]:53 [::2]:5353",
 		"admin_tls_cert = /x.pem",
 		"mss_clamp = maybe",
 		"pool4 = 10.0.0.0/16\npool4 = 10.1.0.0/16",
 		"no equals sign",
+		"allow_private_ipv4 = yes", // with the Well-Known Prefix
 	} {
 		if _, err := Parse(strings.NewReader(s)); err == nil {
 			t.Errorf("accepted %q", s)

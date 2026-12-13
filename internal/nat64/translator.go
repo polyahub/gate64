@@ -397,6 +397,11 @@ func (t *Translator) from6(p []byte, emit func([]byte)) {
 		t.local6(p, &h, emit)
 		return
 	}
+	if h.dst.IsMulticast() {
+		// The kernel's own housekeeping on the TUN device (MLD reports
+		// sent from ::); nothing to translate and not worth a counter.
+		return
+	}
 	if !validSrc6(h.src) {
 		t.stats.drop(DropMalformed)
 		return

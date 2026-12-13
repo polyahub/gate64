@@ -39,6 +39,11 @@ type Config struct {
 	// Allowed reports whether an IPv4 address may be synthesized (the
 	// translator's destination policy). Nil allows everything.
 	Allowed func(netip.Addr) bool
+	// Exclude lists AAAA addresses that are treated as absent, so that
+	// the name is synthesized from its A records instead (RFC 6147
+	// section 5.1.4); ::/0 synthesizes every name that has A records.
+	// ::ffff:0:0/96 is always excluded.
+	Exclude []netip.Prefix
 	Timeout time.Duration // per upstream attempt; default 2s
 }
 
@@ -308,7 +313,7 @@ func (s *Server) handle(q []byte, overTCP bool) []byte {
 	if m.qtype != typeAAAA || m.qclass != classIN || m.opcode != 0 {
 		return resp
 	}
-	if rcode(resp) != rcodeNoError || hasUsableAAAA(resp) {
+	if rcode(resp) != rcodeNoError || hasUsableAAAA(resp, s.cfg.Exclude) {
 		return resp
 	}
 	// No AAAA: look up A records and synthesize.
@@ -318,7 +323,15 @@ func (s *Server) handle(q []byte, overTCP bool) []byte {
 	if err != nil || rcode(aresp) != rcodeNoError {
 		return resp
 	}
-	syn, n, err := synthesize(q, m, aresp, s.cfg.Prefix, s.cfg.Allowed)
+	allowed := s.cfg.Allowed
+	if allowed != nil && isIPv4OnlyArpa(q[headerLen:m.qtypeOff]) {
+		// Clients such as 464XLAT CLATs learn the NAT64 prefix from the
+		// AAAA records synthesized for ipv4only.arpa (RFC 7050). Its A
+		// records are special-purpose addresses that the destination
+		// filter would otherwise drop.
+		allowed = func(a netip.Addr) bool { return ipv4OnlyAddr(a) || s.cfg.Allowed(a) }
+	}
+	syn, n, err := synthesize(q, m, aresp, s.cfg.Prefix, allowed)
 	if err != nil || n == 0 {
 		return resp
 	}
@@ -568,18 +581,55 @@ func answers(m []byte) ([]rr, error) {
 
 var mapped6 = netip.MustParsePrefix("::ffff:0:0/96")
 
+// ipv4OnlyArpa is the name ipv4only.arpa in wire format (RFC 7050).
+var ipv4OnlyArpa = []byte("\x08ipv4only\x04arpa\x00")
+
+// isIPv4OnlyArpa reports whether the wire-format name is ipv4only.arpa,
+// ignoring ASCII case.
+func isIPv4OnlyArpa(name []byte) bool {
+	if len(name) != len(ipv4OnlyArpa) {
+		return false
+	}
+	for i, c := range name {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != ipv4OnlyArpa[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ipv4OnlyAddr reports whether a is one of the well-known addresses of
+// ipv4only.arpa, 192.0.0.170 and 192.0.0.171.
+func ipv4OnlyAddr(a netip.Addr) bool {
+	return a == netip.AddrFrom4([4]byte{192, 0, 0, 170}) || a == netip.AddrFrom4([4]byte{192, 0, 0, 171})
+}
+
 // hasUsableAAAA reports whether a response carries an AAAA record outside
-// the excluded IPv4-mapped range (RFC 6147 section 5.1.4).
-func hasUsableAAAA(resp []byte) bool {
+// the exclusion set: the IPv4-mapped range and the configured prefixes
+// (RFC 6147 section 5.1.4).
+func hasUsableAAAA(resp []byte, exclude []netip.Prefix) bool {
 	rrs, err := answers(resp)
 	if err != nil {
 		return true // do not synthesize from something we cannot parse
 	}
 	for _, r := range rrs {
-		if r.typ == typeAAAA && len(r.rdata) == 16 {
-			if !mapped6.Contains(netip.AddrFrom16([16]byte(r.rdata))) {
-				return true
-			}
+		if r.typ == typeAAAA && len(r.rdata) == 16 && !excluded(netip.AddrFrom16([16]byte(r.rdata)), exclude) {
+			return true
+		}
+	}
+	return false
+}
+
+func excluded(a netip.Addr, exclude []netip.Prefix) bool {
+	if mapped6.Contains(a) {
+		return true
+	}
+	for _, p := range exclude {
+		if p.Contains(a) {
+			return true
 		}
 	}
 	return false

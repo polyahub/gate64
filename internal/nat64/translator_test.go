@@ -934,3 +934,19 @@ func TestChecksumAdjust(t *testing.T) {
 		}
 	}
 }
+
+func TestKernelMulticastIgnored(t *testing.T) {
+	tr, _ := newTestTranslator(t, nil)
+	// MLDv2 report from the unspecified address, as the kernel sends when
+	// the TUN device comes up.
+	report := build6(netip.IPv6Unspecified(), netip.MustParseAddr("ff02::16"), protoICMPv6, 1,
+		icmpMsg(143, 0, 0, make([]byte, 20)))
+	if out := run(tr, report); len(out) != 0 {
+		t.Fatalf("multicast packet translated: %x", out)
+	}
+	for r, n := range tr.stats.Drops() {
+		if n != 0 {
+			t.Errorf("drop counter %s = %d, want no drops", r, n)
+		}
+	}
+}

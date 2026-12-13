@@ -53,6 +53,7 @@ type Config struct {
 	// DNS64
 	DNS64Listen   []string
 	DNS64Upstream []string
+	DNS64Exclude  []netip.Prefix // AAAA records treated as absent
 }
 
 // Default returns the default configuration.
@@ -169,18 +170,7 @@ func (c *Config) set(k, v string) error {
 	case "allow_private_ipv4":
 		c.AllowPrivateIPv4, err = parseBool(v)
 	case "deny_ipv4":
-		c.DenyIPv4 = nil
-		for _, s := range splitList(v) {
-			p, perr := netip.ParsePrefix(s)
-			if perr != nil {
-				a, aerr := netip.ParseAddr(s)
-				if aerr != nil {
-					return perr
-				}
-				p = netip.PrefixFrom(a, a.BitLen())
-			}
-			c.DenyIPv4 = append(c.DenyIPv4, p.Masked())
-		}
+		c.DenyIPv4, err = parsePrefixes(v)
 	case "mapping_reuse_after":
 		c.MappingReuseAfter, err = time.ParseDuration(v)
 	case "icmp_rate":
@@ -203,10 +193,36 @@ func (c *Config) set(k, v string) error {
 		c.DNS64Listen = splitList(v)
 	case "dns64_upstream":
 		c.DNS64Upstream = splitList(v)
+	case "dns64_exclude":
+		if c.DNS64Exclude, err = parsePrefixes(v); err == nil {
+			for _, p := range c.DNS64Exclude {
+				if !p.Addr().Is6() {
+					return fmt.Errorf("%s is not an IPv6 prefix", p)
+				}
+			}
+		}
 	default:
 		return errors.New("unknown option")
 	}
 	return err
+}
+
+// parsePrefixes parses a list of prefixes; a bare address stands for a
+// /32 or /128.
+func parsePrefixes(v string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, s := range splitList(v) {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			a, aerr := netip.ParseAddr(s)
+			if aerr != nil {
+				return nil, err
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
 }
 
 // finish applies derived defaults and validates the configuration.
@@ -219,6 +235,11 @@ func (c *Config) finish() error {
 	}
 	if err := nat64.ValidatePrefix(c.Prefix); err != nil {
 		return fmt.Errorf("prefix: %w", err)
+	}
+	if c.AllowPrivateIPv4 && c.Prefix == nat64.WellKnownPrefix {
+		// RFC 6052 section 3.1: the Well-Known Prefix must not represent
+		// non-global IPv4 addresses.
+		return fmt.Errorf("allow_private_ipv4: needs a network-specific prefix; %v must not be used for private IPv4 addresses (RFC 6052 section 3.1)", c.Prefix)
 	}
 	if !c.Pool4.IsValid() || !c.Pool4.Addr().Is4() || c.Pool4.Bits() < 8 || c.Pool4.Bits() > 30 {
 		return fmt.Errorf("pool4: %v must be an IPv4 prefix between /8 and /30", c.Pool4)

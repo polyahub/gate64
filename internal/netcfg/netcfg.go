@@ -39,6 +39,10 @@ func LinkUp(dev string, mtu int) error {
 	if !ValidIfName(dev) {
 		return fmt.Errorf("invalid interface name %q", dev)
 	}
+	// No IPv6 link-local address on the device: the kernel would otherwise
+	// send router solicitations and MLD reports into the translator. Fails
+	// harmlessly when IPv6 is disabled.
+	_, _ = run("ip", "link", "set", "dev", dev, "addrgenmode", "none")
 	_, err := run("ip", "link", "set", "dev", dev, "mtu", strconv.Itoa(mtu), "up")
 	return err
 }

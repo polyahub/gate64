@@ -290,6 +290,16 @@ func (u *upstream) answer(q []byte, tcp bool) [][]byte {
 		if qtype == A {
 			a(qptr, "10.0.0.1")
 		}
+	case "v6only.example.":
+		if qtype == AAAA {
+			a(qptr, "2001:db8::6")
+		}
+	case "ipv4only.arpa.", "wka.example.":
+		if qtype == A {
+			a(qptr, "192.0.0.170")
+			a(qptr, "192.0.0.171")
+			a(qptr, "10.0.0.1")
+		}
 	case "servfail.example.":
 		if qtype == AAAA {
 			resp[3] |= 2
@@ -321,8 +331,10 @@ func newServer(t *testing.T, upstreams ...string) *Server {
 		Listen:    []string{"[::1]:0"},
 		Upstreams: upstreams,
 		Prefix:    prefix,
-		Allowed:   func(a netip.Addr) bool { return !netip.MustParsePrefix("10.0.0.0/8").Contains(a) },
-		Timeout:   500 * time.Millisecond,
+		Allowed: func(a netip.Addr) bool {
+			return !netip.MustParsePrefix("10.0.0.0/8").Contains(a) && !netip.MustParsePrefix("192.0.0.0/24").Contains(a)
+		},
+		Timeout: 500 * time.Millisecond,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -333,6 +345,30 @@ func newServer(t *testing.T, upstreams ...string) *Server {
 // ---------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------
+
+func TestExclude(t *testing.T) {
+	u := startUpstream(t)
+	for _, c := range []struct {
+		exclude, name, want string
+	}{
+		{"", "dual.example", "dual.example. AAAA 2001:db8::2"},
+		{"2001:db9::/32", "dual.example", "dual.example. AAAA 2001:db8::2"},
+		{"2001:db8::/32", "dual.example", "dual.example. AAAA 64:ff9b::c000:202"},
+		{"::/0", "dual.example", "dual.example. AAAA 64:ff9b::c000:202"},
+		{"::/0", "v4only.example", "v4only.example. AAAA 64:ff9b::c000:201"},
+		// Without A records the real AAAA answer is returned.
+		{"::/0", "v6only.example", "v6only.example. AAAA 2001:db8::6"},
+	} {
+		s := newServer(t, u.addr)
+		if c.exclude != "" {
+			s.cfg.Exclude = []netip.Prefix{netip.MustParsePrefix(c.exclude)}
+		}
+		r := parse(t, s.handle(buildQuery(1, c.name, 28, 0), false))
+		if got := answerList(r); got != c.want || r.rcode != 0 {
+			t.Errorf("exclude %q, %s: rcode %d answers %q, want %q", c.exclude, c.name, r.rcode, got, c.want)
+		}
+	}
+}
 
 func TestHandle(t *testing.T) {
 	u := startUpstream(t)
@@ -357,6 +393,12 @@ func TestHandle(t *testing.T) {
 		// compressed against it, get the client's spelling back.
 		{"MiXeD.example", 28, 0, "MiXeD.example. AAAA 64:ff9b::c000:201"},
 		{"wrongid.example", 28, 0, "wrongid.example. AAAA 64:ff9b::c000:201"},
+		// RFC 7050 prefix discovery: the well-known addresses of
+		// ipv4only.arpa are synthesized although the filter rejects them,
+		// for that name only.
+		{"ipv4only.arpa", 28, 0, "ipv4only.arpa. AAAA 64:ff9b::c000:aa; ipv4only.arpa. AAAA 64:ff9b::c000:ab"},
+		{"IPv4Only.ARPA", 28, 0, "IPv4Only.ARPA. AAAA 64:ff9b::c000:aa; IPv4Only.ARPA. AAAA 64:ff9b::c000:ab"},
+		{"wka.example", 28, 0, ""},
 	} {
 		t.Run(c.name+fmt.Sprint(c.qtype), func(t *testing.T) {
 			q := buildQuery(0xbeef, c.name, c.qtype, 0)
@@ -392,7 +434,7 @@ func TestHandle(t *testing.T) {
 		t.Error("a truncated upstream answer must be retried over TCP")
 	}
 	st := s.Stats()
-	if st.Synthesized != 7 || st.Failures != 0 || st.Queries != 12 {
+	if st.Synthesized != 9 || st.Failures != 0 || st.Queries != 15 {
 		t.Errorf("stats %+v", st)
 	}
 }

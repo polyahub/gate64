@@ -180,6 +180,9 @@ func cmdCheck(args []string) error {
 	fmt.Printf("  state_dir          = %s\n", cfg.StateDir)
 	if len(cfg.DNS64Listen) > 0 {
 		fmt.Printf("  dns64_listen       = %s\n", strings.Join(cfg.DNS64Listen, " "))
+		if len(cfg.DNS64Exclude) > 0 {
+			fmt.Printf("  dns64_exclude      = %v\n", cfg.DNS64Exclude)
+		}
 	}
 	return nil
 }

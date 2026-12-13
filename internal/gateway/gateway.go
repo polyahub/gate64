@@ -106,6 +106,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 			Upstreams: cfg.DNS64Upstream,
 			Prefix:    cfg.Prefix,
 			Allowed:   g.tr.DestinationAllowed,
+			Exclude:   cfg.DNS64Exclude,
 		}, log)
 		if err != nil {
 			return nil, err
