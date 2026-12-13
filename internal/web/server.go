@@ -72,6 +72,11 @@ type Server struct {
 	mux *http.ServeMux
 	now func() time.Time
 
+	// verify bounds concurrent password checks: each costs about half a
+	// second of CPU (PBKDF2), so unbounded parallel logins would be a cheap
+	// denial of service.
+	verify chan struct{}
+
 	mu       sync.Mutex
 	sessions map[string]*session
 	fails    map[string][]time.Time
@@ -84,6 +89,7 @@ func New(opt Options) *Server {
 		log:      opt.Logger,
 		mux:      http.NewServeMux(),
 		now:      time.Now,
+		verify:   make(chan struct{}, 2),
 		sessions: map[string]*session{},
 		fails:    map[string][]time.Time{},
 	}
@@ -261,6 +267,35 @@ func (s *Server) loginBlocked(ip string) time.Duration {
 	return 0
 }
 
+// checkPassword verifies a password with bounded concurrency and counts
+// failures for the rate limit. refused means the password was not checked
+// (rate limit, overload or client gone); the response has then been written
+// unless the client is gone.
+func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, user, pw string) (ok, refused bool) {
+	ip := remoteIP(r)
+	select {
+	case s.verify <- struct{}{}:
+		defer func() { <-s.verify }()
+	case <-r.Context().Done():
+		return false, true
+	case <-time.After(10 * time.Second):
+		writeError(w, http.StatusServiceUnavailable, "服务器繁忙，请稍后再试")
+		return false, true
+	}
+	// Checked again after waiting, so parallel attempts cannot exceed the
+	// limit.
+	if wait := s.loginBlocked(ip); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "失败次数过多，请稍后再试")
+		return false, true
+	}
+	if !s.opt.Admin.Verify(user, pw) {
+		s.loginFailed(ip)
+		return false, false
+	}
+	return true, false
+}
+
 func (s *Server) loginFailed(ip string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -337,8 +372,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if !s.opt.Admin.Verify(req.Username, req.Password) {
-		s.loginFailed(ip)
+	ok, refused := s.checkPassword(w, r, req.Username, req.Password)
+	if refused {
+		return
+	}
+	if !ok {
 		s.log.Warn("admin login failed", "user", req.Username, "remote", ip)
 		s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, "login.fail", "登录失败")
 		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
@@ -382,8 +420,11 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request, sess *se
 		writeError(w, http.StatusTooManyRequests, "失败次数过多，请稍后再试")
 		return
 	}
-	if !s.opt.Admin.Verify(sess.user, req.Current) {
-		s.loginFailed(ip)
+	ok, refused := s.checkPassword(w, r, sess.user, req.Current)
+	if refused {
+		return
+	}
+	if !ok {
 		writeError(w, http.StatusBadRequest, "当前密码不正确")
 		return
 	}
