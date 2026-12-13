@@ -244,7 +244,7 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 
 **网关上同时运行着 Docker**
 
-Docker 可能把 iptables 的 `FORWARD` 链默认策略设为 `DROP`，转换前后的包都会被丢弃。可以在 `DOCKER-USER` 链中放行 TUN 设备的流量（规则需要自行持久化）：
+Docker 可能把 iptables 的 `FORWARD` 链默认策略设为 `DROP`（`sudo iptables -S FORWARD` 的第一行是 `-P FORWARD DROP`），转换前后的包都会被丢弃。可以在 `DOCKER-USER` 链中放行 TUN 设备的流量（规则需要自行持久化）：
 
 ```bash
 sudo iptables -I DOCKER-USER -i nat64 -j ACCEPT
@@ -253,7 +253,7 @@ sudo ip6tables -I DOCKER-USER -o nat64 -j ACCEPT
 sudo ip6tables -I DOCKER-USER -i nat64 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ```
 
-白名单在这之前（prerouting 阶段）已经检查过，放行 `nat64` 不会绕过白名单。使用 firewalld 等其他防火墙时也一样：需要放行「虚拟机网卡 → `nat64`」（IPv6）和「`nat64` → 出口网卡」（IPv4）两个方向的转发。
+后两条只在 Docker 也管理 ip6tables（存在 ip6tables 的 `DOCKER-USER` 链）时需要。白名单在这之前（prerouting 阶段）已经检查过，放行 `nat64` 不会绕过白名单。使用 firewalld 等其他防火墙时也一样：需要放行「虚拟机网卡 → `nat64`」（IPv6）和「`nat64` → 出口网卡」（IPv4）两个方向的转发。
 
 **网关自己的 IPv6 地址或默认路由过一段时间后消失**
 
