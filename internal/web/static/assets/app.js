@@ -509,9 +509,9 @@
         h('div', { class: 'card' }, h('h2', { text: t('dash.traffic') }),
           table([t('dash.t.direction'), { text: t('dash.t.received'), class: 'num' }, { text: t('dash.t.sent'), class: 'num' }, { text: t('dash.t.bytes'), class: 'num' }], [
             h('tr', null, h('td', { class: 'nowrap', text: 'IPv6 → IPv4' }), h('td', { class: 'num', text: fmtNum(tr.in6) }),
-              h('td', { class: 'num', text: fmtNum(tr.out4) }), h('td', { class: 'num', text: fmtBytes(tr.out_bytes4) })),
+              h('td', { class: 'num', text: fmtNum(tr.out4) }), h('td', { class: 'num nowrap', text: fmtBytes(tr.out_bytes4) })),
             h('tr', null, h('td', { class: 'nowrap', text: 'IPv4 → IPv6' }), h('td', { class: 'num', text: fmtNum(tr.in4) }),
-              h('td', { class: 'num', text: fmtNum(tr.out6) }), h('td', { class: 'num', text: fmtBytes(tr.out_bytes6) })),
+              h('td', { class: 'num', text: fmtNum(tr.out6) }), h('td', { class: 'num nowrap', text: fmtBytes(tr.out_bytes6) })),
           ], ''),
           h('p', { class: 'hint' }, t('dash.icmp', { icmp: fmtNum(tr.icmp_errors), local: fmtNum(tr.local) }))),
         h('div', { class: 'card' }, h('h2', { text: t('dash.drops') }),

@@ -129,7 +129,7 @@
   "dash.traffic": "Traffic",
   "dash.t.direction": "Direction",
   "dash.t.received": "Received",
-  "dash.t.sent": "Translated",
+  "dash.t.sent": "Sent",
   "dash.t.bytes": "Bytes sent",
   "dash.icmp": "ICMP error messages generated: {icmp}; answered by the gateway itself: {local}.",
   "dash.drops": "Translator drops",
