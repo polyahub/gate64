@@ -8,6 +8,7 @@ package gateway
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -320,10 +322,16 @@ func (g *Gateway) Run(ctx context.Context) error {
 	return runErr
 }
 
+// packetDevice is the TUN device as the translation loop uses it.
+type packetDevice interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+}
+
 // forward runs the translation loop.
-func (g *Gateway) forward(dev *tun.Device) error {
+func (g *Gateway) forward(dev packetDevice) error {
 	buf := make([]byte, 65536)
-	var lastWriteErr time.Time
+	var lastWriteErr, lastPanic time.Time
 	emit := func(b []byte) {
 		if _, err := dev.Write(b); err != nil && time.Since(lastWriteErr) > 10*time.Second {
 			lastWriteErr = time.Now()
@@ -338,8 +346,27 @@ func (g *Gateway) forward(dev *tun.Device) error {
 			}
 			return err
 		}
-		g.tr.Translate(buf[:n], emit)
+		g.translate(buf[:n], emit, &lastPanic)
 	}
+}
+
+// translate translates one packet. A bug that one packet triggers must not
+// stop the gateway for everyone: the packet is dropped and counted, and the
+// failure is logged at most once a minute.
+func (g *Gateway) translate(pkt []byte, emit func([]byte), lastPanic *time.Time) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		g.stats.Drop(nat64.DropInternal)
+		if time.Since(*lastPanic) >= time.Minute {
+			*lastPanic = time.Now()
+			g.log.Error("the translator failed on a packet and dropped it; please report this",
+				"panic", r, "packet", hex.EncodeToString(pkt[:min(len(pkt), 128)]), "stack", string(debug.Stack()))
+		}
+	}()
+	g.tr.Translate(pkt, emit)
 }
 
 func (g *Gateway) startAdmin(errc chan<- error) (*http.Server, error) {

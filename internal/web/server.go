@@ -377,14 +377,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		s.log.Warn("admin login failed", "user", req.Username, "remote", ip)
-		s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, "login.fail", "登录失败")
+		s.log.Warn("admin login failed", "user", store.ActorName(req.Username), "remote", ip)
+		s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLoginFail, "登录失败")
 		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	sess := s.newSession(w, r, req.Username)
 	s.log.Info("admin login", "user", req.Username, "remote", ip)
-	s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, "login", "登录成功")
+	s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLogin, "登录成功")
 	writeJSON(w, http.StatusOK, s.sessionInfo(sess))
 }
 

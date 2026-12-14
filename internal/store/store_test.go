@@ -4,10 +4,14 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/polyahub/gate64/internal/firewall"
 )
@@ -166,6 +170,74 @@ func TestBatchIsAtomic(t *testing.T) {
 	}
 	if len(s.Entries()) != 0 {
 		t.Fatal("partial batch stored")
+	}
+}
+
+// Anyone who reaches the login page can make failed logins: their user
+// names are cut, and they cannot push real changes out of the audit log.
+func TestFailedLogins(t *testing.T) {
+	s, path, _ := open(t)
+	for range 3 {
+		s.Record(admin, "whitelist.add", "a real change")
+	}
+	huge := strings.Repeat("x", 1<<20) + "\n\x1b[31m"
+	for range maxFailedLogins + 50 {
+		s.Record(Actor{User: huge, Remote: "192.0.2.9"}, ActionLoginFail, "登录失败")
+	}
+	fails, real := 0, 0
+	for _, e := range s.AuditLog() {
+		if n := utf8.RuneCountInString(e.User); n > maxActorName {
+			t.Fatalf("stored a user name of %d characters", n)
+		}
+		if strings.ContainsAny(e.User, "\n\x1b") {
+			t.Fatalf("control characters in %q", e.User)
+		}
+		switch e.Action {
+		case ActionLoginFail:
+			fails++
+		case "whitelist.add":
+			real++
+		}
+	}
+	if fails != maxFailedLogins || real != 3 {
+		t.Fatalf("%d failed logins and %d real changes kept, want %d and 3", fails, real, maxFailedLogins)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Size() > 64<<10 {
+		t.Fatalf("state file: %v, %d bytes", err, fi.Size())
+	}
+}
+
+// State files written by older versions may hold huge user names.
+func TestAuditNamesCutOnLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	old := state{Version: 1, ACLEnabled: true, Audit: []AuditEntry{
+		{Time: time.Now(), User: strings.Repeat("y", 5000), Remote: "192.0.2.9", Action: ActionLoginFail},
+	}}
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := utf8.RuneCountInString(s.AuditLog()[0].User); n != maxActorName {
+		t.Fatalf("loaded user name has %d characters, want %d", n, maxActorName)
+	}
+}
+
+func TestActorName(t *testing.T) {
+	for in, want := range map[string]string{
+		"admin":                 "admin",
+		"a\tb\x00c":             "a b c",
+		strings.Repeat("张", 70): strings.Repeat("张", 63) + "…",
+	} {
+		if got := ActorName(in); got != want {
+			t.Errorf("ActorName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

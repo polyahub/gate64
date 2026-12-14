@@ -296,6 +296,12 @@ func writeTCPMsg(w io.Writer, m []byte) error {
 
 // handle answers one query; nil means no answer.
 func (s *Server) handle(q []byte, overTCP bool) []byte {
+	if len(q) > 2 && q[2]&0x80 != 0 {
+		// A response, not a query. Answering it would let one forged
+		// response make two servers, or a server and itself, answer each
+		// other forever.
+		return nil
+	}
 	s.queries.Add(1)
 	m, err := parseQuery(q)
 	if err != nil {

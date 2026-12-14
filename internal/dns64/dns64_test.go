@@ -439,6 +439,30 @@ func TestHandle(t *testing.T) {
 	}
 }
 
+// Responses are never answered: a forged response with the server's own
+// address as source would otherwise make it answer itself forever.
+func TestIgnoresResponses(t *testing.T) {
+	u := startUpstream(t)
+	s := newServer(t, u.addr)
+	resp := buildQuery(9, "v4only.example", 28, 0)
+	resp[2] |= 0x80 // QR
+	header := make([]byte, 12)
+	header[2] = 0x80
+	for _, m := range [][]byte{resp, header} {
+		if got := s.handle(m, false); got != nil {
+			t.Errorf("response %x answered with %x", m, got)
+		}
+	}
+	if n := s.Stats().Queries; n != 0 {
+		t.Errorf("responses counted as %d queries", n)
+	}
+	// A malformed query still gets FORMERR.
+	q := make([]byte, 12)
+	if r := parse(t, s.handle(q, false)); r.rcode != 1 {
+		t.Errorf("malformed query: rcode %d, want FORMERR", r.rcode)
+	}
+}
+
 func TestUpstreamFailures(t *testing.T) {
 	// Nothing listens on this port: UDP gets "connection refused".
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -476,8 +500,8 @@ func TestUpstreamFailures(t *testing.T) {
 	}
 	resp := buildQuery(10, "x.example", 28, 0)
 	resp[2] |= 0x80 // a response, not a query
-	if r := parse(t, s.handle(resp, false)); r.rcode != 1 {
-		t.Errorf("response as query: rcode %d, want FORMERR", r.rcode)
+	if got := s.handle(resp, false); got != nil {
+		t.Errorf("response answered with %x, want no answer", got)
 	}
 }
 

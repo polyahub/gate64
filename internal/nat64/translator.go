@@ -45,6 +45,10 @@ var ErrPoolExhausted = errors.New("nat64: IPv4 pool exhausted")
 // requested.
 var ErrNoMapping = errors.New("nat64: no mapping")
 
+// ErrQuota is returned by a Mapper that refuses a new mapping because the
+// client's /64 already holds its share of the pool.
+var ErrQuota = errors.New("nat64: the client's /64 holds its share of the IPv4 pool")
+
 // Mapper maps IPv6 clients to IPv4 pool addresses. Implementations must be
 // safe for concurrent use.
 type Mapper interface {
@@ -95,6 +99,9 @@ const (
 	DropHopLimit
 	DropFragment
 	DropLoop
+	DropSpoofed  // ICMPv6 error about traffic of another client
+	DropInternal // the translator failed on the packet (see Recover)
+	DropQuota    // the client's /64 holds its share of the pool
 	numDropReasons
 )
 
@@ -108,6 +115,9 @@ var dropNames = [numDropReasons]string{
 	DropHopLimit:      "hop_limit",
 	DropFragment:      "fragment",
 	DropLoop:          "loop",
+	DropSpoofed:       "spoofed_error",
+	DropInternal:      "internal_error",
+	DropQuota:         "prefix_quota",
 }
 
 func (r DropReason) String() string {
@@ -131,6 +141,9 @@ type Stats struct {
 }
 
 func (s *Stats) drop(r DropReason) { s.drops[r].Add(1) }
+
+// Drop counts a packet dropped outside the translator.
+func (s *Stats) Drop(r DropReason) { s.drops[r].Add(1) }
 
 // Drops returns the drop counters by reason name.
 func (s *Stats) Drops() map[string]uint64 {
@@ -449,9 +462,18 @@ func (t *Translator) from6(p []byte, emit func([]byte)) {
 	if h.proto == protoICMPv6 && !t.check6to4Echo(payload, h.src, h.dst) {
 		return
 	}
+	// Check the transport header before the client gets a pool address.
+	if first && (h.proto == protoTCP && len(payload) < 20 || h.proto == protoUDP && len(payload) < 8) {
+		t.stats.drop(DropMalformed)
+		return
+	}
 	src4, err := t.m.Map6(h.src, true)
 	if err != nil {
-		t.stats.drop(DropPoolExhausted)
+		if errors.Is(err, ErrQuota) {
+			t.stats.drop(DropQuota)
+		} else {
+			t.stats.drop(DropPoolExhausted)
+		}
 		t.icmp6Error(p, 1, 3, 0, emit) // address unreachable (RFC 6146)
 		return
 	}
@@ -466,19 +488,11 @@ func (t *Translator) from6(p []byte, emit func([]byte)) {
 		proto = protoICMP
 	case protoTCP:
 		if first {
-			if len(l4) < 18 {
-				t.stats.drop(DropMalformed)
-				return
-			}
 			c := binary.BigEndian.Uint16(l4[16:])
 			binary.BigEndian.PutUint16(l4[16:], adjust(c, sumAddr(h.src)+sumAddr(h.dst), sumAddr(src4)+sumAddr(dst4)))
 		}
 	case protoUDP:
 		if first {
-			if len(l4) < 8 {
-				t.stats.drop(DropMalformed)
-				return
-			}
 			if c := binary.BigEndian.Uint16(l4[6:]); c != 0 {
 				n := adjust(c, sumAddr(h.src)+sumAddr(h.dst), sumAddr(src4)+sumAddr(dst4))
 				if n == 0 {
@@ -623,13 +637,25 @@ func (t *Translator) icmpErr6to4(p []byte, h *ip6Info, dst4 netip.Addr, emit fun
 		return
 	}
 	out := t.out[:maxICMP4Error]
-	n, innerFrag, ok := t.inner6to4(icmp[8:], out[28:])
+	n, innerFrag, innerDst, ok := t.inner6to4(icmp[8:], out[28:])
 	if !ok {
 		t.stats.drop(DropNoMapping)
 		return
 	}
+	// Port and protocol unreachable come from the destination host itself,
+	// so one client cannot report them about another client's connections.
+	// The other errors may come from any router on the IPv6 side.
+	if (typ == 1 && code == 4 || typ == 4 && code == 1) && innerDst != h.src {
+		t.stats.drop(DropSpoofed)
+		return
+	}
 	if typ == 2 {
 		mtu := binary.BigEndian.Uint32(icmp[4:8])
+		if mtu < minMTU6 {
+			// Invalid (RFC 8200 section 5). Passed on, it would lower the
+			// path MTU towards the gateway's address for every client.
+			mtu = minMTU6
+		}
 		sub := uint32(20)
 		if innerFrag {
 			sub = 28
@@ -660,20 +686,21 @@ func (t *Translator) icmpErr6to4(p []byte, h *ip6Info, dst4 netip.Addr, emit fun
 
 // inner6to4 translates the IPv6 packet embedded in an ICMPv6 error into
 // IPv4, writing at most len(out) bytes. It returns the number of bytes
-// written and whether the inner packet carried a Fragment header.
-func (t *Translator) inner6to4(in, out []byte) (int, bool, bool) {
+// written, whether the inner packet carried a Fragment header and its
+// destination.
+func (t *Translator) inner6to4(in, out []byte) (int, bool, netip.Addr, bool) {
 	ih, ok := parse6(in, true)
 	if !ok || len(out) < 20 {
-		return 0, false, false
+		return 0, false, netip.Addr{}, false
 	}
 	// The inner packet was sent by an IPv4 host to one of our clients.
 	isrc4, ok := Extract(t.cfg.Prefix, ih.src)
 	if !ok {
-		return 0, false, false
+		return 0, false, netip.Addr{}, false
 	}
 	idst4, err := t.m.Map6(ih.dst, false)
 	if err != nil {
-		return 0, false, false
+		return 0, false, netip.Addr{}, false
 	}
 	ulen := ih.plen - (ih.l4off - 40) // original upper-layer length
 	if ulen < 0 {
@@ -727,7 +754,7 @@ func (t *Translator) inner6to4(in, out []byte) (int, bool, bool) {
 	}
 	total := min(20+ulen, 0xffff)
 	put4(out, ih.tc, total, id, ff, ih.hopLimit, proto, isrc4, idst4)
-	return 20 + m, ih.hasFrag, true
+	return 20 + m, ih.hasFrag, ih.dst, true
 }
 
 // pointer6to4 maps an ICMPv6 Parameter Problem pointer to the equivalent

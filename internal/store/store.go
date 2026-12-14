@@ -29,9 +29,35 @@ import (
 const (
 	maxNote  = 200
 	maxAudit = 1000
+	// Failed logins can be written by anyone who reaches the login page:
+	// they only displace each other beyond this many entries.
+	maxFailedLogins = 100
+	maxActorName    = 64
 	// MaxEntries bounds the whitelist size.
 	MaxEntries = 10000
 )
+
+// Audit actions recorded by the admin backend.
+const (
+	ActionLogin     = "login"
+	ActionLoginFail = "login.fail"
+)
+
+// ActorName makes a user name fit for the audit log and the service log:
+// control characters become spaces and the name is cut to 64 characters.
+// A failed login records whatever the client sent.
+func ActorName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	if utf8.RuneCountInString(s) > maxActorName {
+		s = string([]rune(s)[:maxActorName-1]) + "…"
+	}
+	return s
+}
 
 // Entry is one whitelist rule. IPv6 and MAC are optional, but at least one
 // is set; when both are set the client must match both.
@@ -132,6 +158,10 @@ func Open(path string, apply func(firewall.Policy) error) (*Store, error) {
 				return nil, fmt.Errorf("%s: entry %s: %w", path, e.ID, err)
 			}
 			s.st.Entries[i].IPv6, s.st.Entries[i].MAC, s.st.Entries[i].Note = n.IPv6, n.MAC, n.Note
+		}
+		// Older versions stored failed-login user names in full.
+		for i, a := range s.st.Audit {
+			s.st.Audit[i].User, s.st.Audit[i].Remote = ActorName(a.User), ActorName(a.Remote)
 		}
 	}
 	return s, nil
@@ -295,7 +325,21 @@ func (s *Store) clone() state {
 }
 
 func (s *Store) audit(st *state, a Actor, action, detail string) {
-	st.Audit = append(st.Audit, AuditEntry{Time: s.now().UTC(), User: a.User, Remote: a.Remote, Action: action, Detail: detail})
+	if action == ActionLoginFail {
+		n, oldest := 0, -1
+		for i, e := range st.Audit {
+			if e.Action == ActionLoginFail {
+				if oldest < 0 {
+					oldest = i
+				}
+				n++
+			}
+		}
+		if n >= maxFailedLogins {
+			st.Audit = append(st.Audit[:oldest:oldest], st.Audit[oldest+1:]...)
+		}
+	}
+	st.Audit = append(st.Audit, AuditEntry{Time: s.now().UTC(), User: ActorName(a.User), Remote: ActorName(a.Remote), Action: action, Detail: detail})
 	if len(st.Audit) > maxAudit {
 		st.Audit = append([]AuditEntry(nil), st.Audit[len(st.Audit)-maxAudit:]...)
 	}

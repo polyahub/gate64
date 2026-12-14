@@ -115,6 +115,9 @@
     hop_limit: '跳数 / TTL 耗尽',
     fragment: '无法转换的分片',
     loop: '环路（目标属于地址池）',
+    spoofed_error: '伪造的 ICMPv6 差错报文（涉及其他客户端的连接）',
+    internal_error: '转换器内部错误（请报告）',
+    prefix_quota: '该 /64 网段占用的池地址已达上限',
   };
 
   const AUDIT_ACTIONS = {

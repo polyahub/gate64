@@ -881,6 +881,60 @@ func TestPortUnreachable6to4(t *testing.T) {
 	valid4(t, inner) // complete quoted datagram: checksum must verify
 }
 
+// A client can only report port unreachable about traffic addressed to
+// itself. Errors that routers send, such as Packet Too Big, are accepted
+// from any address, with the MTU raised to the IPv6 minimum.
+func TestErrorsAboutOtherClients(t *testing.T) {
+	tr, m := newTestTranslator(t, nil)
+	other := netip.MustParseAddr("2001:db8:1::99")
+	for _, a := range []netip.Addr{client6, other} {
+		if _, err := m.Map6(a, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := fill6(build6(remote6, other, protoUDP, 50, udpSeg(53, 4444, []byte("reply"))))
+	forged := fill6(build6(client6, remote6, protoICMPv6, 64, icmpMsg(1, 4, 0, orig)))
+	if out := run(tr, forged); len(out) != 0 {
+		t.Fatalf("a port unreachable about another client's traffic was translated (%d packets)", len(out))
+	}
+	if n := tr.stats.Dropped(DropSpoofed); n != 1 {
+		t.Fatalf("spoofed_error counter %d, want 1", n)
+	}
+	proto := fill6(build6(client6, remote6, protoICMPv6, 64, icmpMsg(4, 1, 6, orig)))
+	if out := run(tr, proto); len(out) != 0 {
+		t.Fatal("a protocol unreachable about another client's traffic was translated")
+	}
+
+	// client6 may be a router in front of other: Packet Too Big passes.
+	for _, c := range []struct{ mtu, want uint32 }{{1400, 1380}, {1280, 1260}, {600, 1260}, {0, 1260}} {
+		ptb := fill6(build6(client6, remote6, protoICMPv6, 64, icmpMsg(2, 0, c.mtu, orig)))
+		out := one(t, run(tr, ptb))
+		valid4(t, out)
+		if got := binary.BigEndian.Uint16(out[26:]); uint32(got) != c.want {
+			t.Errorf("Packet Too Big with MTU %d became MTU %d, want %d", c.mtu, got, c.want)
+		}
+	}
+}
+
+// Packets that are dropped as malformed must not take a pool address.
+func TestShortSegmentsGetNoMapping(t *testing.T) {
+	tr, m := newTestTranslator(t, nil)
+	for _, pkt := range [][]byte{
+		build6(client6, remote6, protoTCP, 64, make([]byte, 19)),
+		build6(client6, remote6, protoUDP, 64, make([]byte, 7)),
+	} {
+		if out := run(tr, pkt); len(out) != 0 {
+			t.Fatal("a truncated segment was translated")
+		}
+	}
+	if _, err := m.Map6(client6, false); err == nil {
+		t.Fatal("a truncated segment allocated a pool address")
+	}
+	if n := tr.stats.Dropped(DropMalformed); n != 2 {
+		t.Fatalf("malformed counter %d, want 2", n)
+	}
+}
+
 func TestTimeExceeded6to4Pointer(t *testing.T) {
 	tr, _ := mapped(t, nil)
 	orig := fill6(build6(remote6, client6, protoUDP, 50, udpSeg(53, 4444, nil)))
