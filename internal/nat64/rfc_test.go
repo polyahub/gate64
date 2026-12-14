@@ -28,7 +28,9 @@ func TestExtensionHeaderAfterFragment(t *testing.T) {
 	}
 }
 
-func TestExtractNeedsZeroSuffix(t *testing.T) {
+// RFC 6052 section 2.2: the "u" octet must be zero, and translators ignore
+// the suffix.
+func TestExtractUOctetAndSuffix(t *testing.T) {
 	v4 := netip.MustParseAddr("192.0.2.33")
 	for _, ps := range []string{"2001:db8::/32", "2001:db8:100::/40", "2001:db8:122::/48", "2001:db8:122:300::/56", "2001:db8:122:344::/64", "64:ff9b::/96"} {
 		p := netip.MustParsePrefix(ps)
@@ -46,24 +48,31 @@ func TestExtractNeedsZeroSuffix(t *testing.T) {
 		}
 		b = a.As16()
 		b[15] |= 1
-		if _, ok := Extract(p, netip.AddrFrom16(b)); ok {
-			t.Errorf("%s: accepted a non-zero suffix", ps)
+		if got, ok := Extract(p, netip.AddrFrom16(b)); !ok || got != v4 {
+			t.Errorf("%s: Extract(%s) with a non-zero suffix = %s %v, want %s", ps, netip.AddrFrom16(b), got, ok, v4)
 		}
 	}
 	if err := ValidatePrefix(netip.MustParsePrefix("2001:db8:0:0:ff00::/96")); err == nil {
 		t.Error("a /96 prefix with a non-zero u-octet was accepted")
 	}
-	// A packet to such an address is not translated (under a /64 prefix,
-	// where the address has a suffix).
+	// Under a /64 prefix, where the address has a suffix: a packet to an
+	// address with a non-zero suffix is translated, one with a non-zero
+	// u-octet is not.
+	p64 := netip.MustParsePrefix("2001:db8:64::/64")
 	tr64, _ := mapped(t, func(c *Config) {
-		c.Prefix = netip.MustParsePrefix("2001:db8:64::/64")
+		c.Prefix = p64
 		c.Addr6 = Embed(c.Prefix, c.Addr4)
 	})
-	dst := Embed(netip.MustParsePrefix("2001:db8:64::/64"), remote4).As16()
+	dst := Embed(p64, remote4).As16()
 	dst[15] = 9
-	pkt := fill6(build6(client6, netip.AddrFrom16(dst), protoUDP, 64, udpSeg(4000, 53, []byte("x"))))
-	if out := run(tr64, pkt); len(out) != 0 {
-		t.Fatal("translated a packet to an address with a non-zero suffix")
+	out := run(tr64, fill6(build6(client6, netip.AddrFrom16(dst), protoUDP, 64, udpSeg(4000, 53, []byte("x")))))
+	if len(out) != 1 || netip.AddrFrom4([4]byte(out[0][16:20])) != remote4 {
+		t.Fatalf("packet to %s: %d packets, want one to %s", netip.AddrFrom16(dst), len(out), remote4)
+	}
+	dst = Embed(p64, remote4).As16()
+	dst[8] = 1
+	if out := run(tr64, fill6(build6(client6, netip.AddrFrom16(dst), protoUDP, 64, udpSeg(4000, 53, []byte("x"))))); len(out) != 0 {
+		t.Fatal("translated a packet to an address with a non-zero u-octet")
 	}
 }
 

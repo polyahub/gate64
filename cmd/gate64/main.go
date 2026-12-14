@@ -5,7 +5,7 @@
 //
 //	gate64 [run] [-config FILE]        run the gateway
 //	gate64 passwd [-config FILE]       set the admin password
-//	gate64 check [-config FILE]        validate the configuration
+//	gate64 check [-config FILE]        validate the configuration and routes
 //	gate64 version                     print version and copyright
 package main
 
@@ -39,7 +39,8 @@ Usage:
   gate64 [run] [-config FILE] [-debug]   run the gateway
   gate64 passwd [-config FILE] [-user NAME]
                                          set the admin password (reads it from stdin)
-  gate64 check [-config FILE]            validate the configuration and print it
+  gate64 check [-config FILE]            validate the configuration and the host's
+                                         routes, and print the configuration
   gate64 version                         print version and copyright
 
 The default configuration file is %s; when it does not exist the
@@ -169,6 +170,10 @@ func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	cfg, err := loadConfig(fs, args)
 	if err != nil {
+		return err
+	}
+	// The host's routes, as gate64 run checks them before it starts.
+	if err := gateway.CheckRoutes(cfg); err != nil {
 		return err
 	}
 	fmt.Printf("configuration OK\n")

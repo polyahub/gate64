@@ -274,6 +274,38 @@ func (g *Gateway) checkReuseAfter() {
 	}
 }
 
+// ownRoute is a route that gate64 adds on its TUN device, with the setting
+// it comes from.
+type ownRoute struct {
+	setting string
+	prefix  netip.Prefix
+}
+
+func ownRoutes(cfg *config.Config) []ownRoute {
+	r := []ownRoute{{"pool4", cfg.Pool4}, {"prefix", cfg.Prefix}}
+	if !cfg.Prefix.Contains(cfg.Addr6) {
+		r = append(r, ownRoute{"ipv6_addr", netip.PrefixFrom(cfg.Addr6, 128)})
+	}
+	return r
+}
+
+// CheckRoutes fails when a route of the host lies inside one of the routes
+// that gate64 adds on its TUN device (pool4, the NAT64 prefix and ipv6_addr
+// outside the prefix): gate64 would take it over, or it would take part of
+// gate64's route away. Run does not start then.
+func CheckRoutes(cfg *config.Config) error {
+	for _, r := range ownRoutes(cfg) {
+		c, err := netcfg.RouteConflicts(r.prefix, cfg.TunName)
+		if err != nil {
+			return fmt.Errorf("routes: %w", err)
+		}
+		if len(c) > 0 {
+			return fmt.Errorf("%s %v overlaps existing routes (%s): choose another %s", r.setting, r.prefix, strings.Join(c, ", "), r.setting)
+		}
+	}
+	return nil
+}
+
 // Run starts the gateway and blocks until ctx is cancelled or the
 // translation loop fails. On return the firewall table is removed and the
 // TUN device, with its routes, is gone. The admin backend and DNS64 are not
@@ -304,18 +336,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 	}()
 
-	routes := []netip.Prefix{g.cfg.Pool4, g.cfg.Prefix}
-	if !g.cfg.Prefix.Contains(g.cfg.Addr6) {
-		routes = append(routes, netip.PrefixFrom(g.cfg.Addr6, 128))
-	}
-	for _, r := range routes {
-		c, err := netcfg.RouteConflicts(r, g.cfg.TunName)
-		if err != nil {
-			return fmt.Errorf("routes: %w", err)
-		}
-		if len(c) > 0 {
-			return fmt.Errorf("%v overlaps existing routes (%s): choose another pool4 or prefix", r, strings.Join(c, ", "))
-		}
+	if err := CheckRoutes(g.cfg); err != nil {
+		return err
 	}
 
 	// The whitelist must be in force before the TUN device gets a packet.
@@ -343,8 +365,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 	if err := netcfg.LinkUp(dev.Name(), g.cfg.TunMTU); err != nil {
 		return err
 	}
-	for _, r := range routes {
-		if err := netcfg.ReplaceRoute(dev.Name(), r); err != nil {
+	for _, r := range ownRoutes(g.cfg) {
+		if err := netcfg.ReplaceRoute(dev.Name(), r.prefix); err != nil {
 			return err
 		}
 	}

@@ -478,13 +478,17 @@ nsx gw nft delete table inet gate64
 # ---------------------------------------------------------------------
 log "routes that the pool would take over"
 nsx gw ip route add 198.18.1.0/24 dev wan0
+if ip netns exec g64-gw "$BIN" check -config "$WORK/gate64.conf" >"$WORK/check.out" 2>&1; then
+	fail "gate64 check passed over a route inside the pool"
+fi
+grep -q "overlaps existing routes (198.18.1.0/24 dev wan0)" "$WORK/check.out" || fail "gate64 check does not name the conflicting route: $(cat "$WORK/check.out")"
 if ip netns exec g64-gw timeout 20 "$BIN" run -config "$WORK/gate64.conf" >>"$WORK/gate64.log" 2>&1; then
 	fail "gate64 started over a route inside its pool"
 fi
 grep -q "overlaps existing routes (198.18.1.0/24 dev wan0)" "$WORK/gate64.log" || fail "the log does not name the conflicting route"
 [ -n "$(nsx gw ip -4 route show 198.18.1.0/24)" ] || fail "the conflicting route was removed"
 if nsx gw nft list table inet gate64 >/dev/null 2>&1; then fail "a table was left behind"; fi
-ok "gate64 refuses to start over a route inside its pool and leaves it alone"
+ok "gate64 check reports a route inside the pool; gate64 does not start over it and leaves it alone"
 nsx gw ip route del 198.18.1.0/24 dev wan0
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$PASS"

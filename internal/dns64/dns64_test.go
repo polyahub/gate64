@@ -608,7 +608,7 @@ func TestClientLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	for i := range 40 {
+	for i := range maxUDPPerClient + 8 {
 		c.Write(buildQuery(uint16(i), "v4only.example", 28, 0))
 	}
 	got := 0
@@ -621,7 +621,7 @@ func TestClientLimits(t *testing.T) {
 		got++
 	}
 	if got != maxUDPPerClient {
-		t.Errorf("%d answers to 40 queries in flight from one client, want %d", got, maxUDPPerClient)
+		t.Errorf("%d answers to %d queries in flight from one client, want %d", got, maxUDPPerClient+8, maxUDPPerClient)
 	}
 
 	var conns []net.Conn

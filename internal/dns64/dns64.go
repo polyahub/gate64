@@ -97,12 +97,15 @@ func New(cfg Config, log *slog.Logger) (*Server, error) {
 }
 
 // Resource limits: concurrent UDP queries in all, and per client network
-// (/64), open TCP connections in all and per client network.
+// (/64), open TCP connections in all and per client network. One network
+// may hold half of each, like a /64 of the address pool: where all clients
+// share one /64, they share its half. A query over the limit is not
+// answered (the client asks again), a connection over it is closed.
 const (
 	maxUDPQueries   = 256
-	maxUDPPerClient = 32
+	maxUDPPerClient = maxUDPQueries / 2
 	maxTCPConns     = 64
-	maxTCPPerClient = 8
+	maxTCPPerClient = maxTCPConns / 2
 )
 
 // perClient counts what each client network (an IPv6 /64, or an IPv4

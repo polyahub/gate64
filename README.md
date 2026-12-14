@@ -137,6 +137,7 @@ dig +short AAAA ipv4only.arpa
 
 - DNS64 只为**没有** AAAA 记录的域名合成地址。如果虚拟机本身没有 IPv6 互联网连接（例如只有 ULA 地址），请设置 `dns64_exclude = ::/0`，让同时有 IPv4 和 IPv6 地址的网站也走 NAT64。
 - 如果虚拟机有 IPv6 互联网连接、并且网关使用默认前缀 `64:ff9b::/96`，也可以使用公共 DNS64 服务，例如 Google Public DNS64 `2001:4860:4860::6464`。
+- DNS64 同时处理的 UDP 查询最多 256 个、TCP 连接最多 64 个，同一个 /64 网段最多占用其中一半；所有虚拟机都在同一个 /64 网段时，它们共用这一半。超出的 UDP 查询不回答（客户端会重试），超出的 TCP 连接会被关闭。
 
 ## 白名单规则
 
@@ -196,9 +197,9 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `prefix` | `64:ff9b::/96` | NAT64 前缀，长度为 /32、/40、/48、/56、/64 或 /96 |
+| `prefix` | `64:ff9b::/96` | NAT64 前缀，长度为 /32、/40、/48、/56、/64 或 /96；第 64–71 位必须为 0（RFC 6052），例如 `2001:db8:64::/96` 可以，`2001:db8:0:0:ff00::/96` 不行 |
 | `pool4` | `198.18.0.0/16` | 地址池，只在网关内部使用，不与现有网络冲突即可；可容纳「池大小 − 3」个客户端地址 |
-| `ipv4_addr`、`ipv6_addr` | 池的第一个地址及其 NAT64 地址 | 转换器自身的地址，用于发送 ICMP 差错报文 |
+| `ipv4_addr`、`ipv6_addr` | 池的第一个地址及其 NAT64 地址 | 转换器自身的地址，用于发送 ICMP 差错报文；`ipv6_addr` 必须是单播地址，在 NAT64 前缀内时只能对应 `ipv4_addr` 或池内的地址 |
 | `tun_name`、`tun_mtu` | `nat64`、`1500` | TUN 设备的名称和 MTU |
 | `ipv6_frag_mtu` | `1280` | 没有设置 DF 的 IPv4 包，转换后按这个大小分片 |
 | `allow_private_ipv4` | `false` | 允许访问私有 IPv4 地址；需要同时把 `prefix` 改成自己的前缀 |
@@ -218,7 +219,7 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 | `dns64_upstream` | `/etc/resolv.conf` 中的服务器 | DNS64 的上游 DNS 服务器 |
 | `dns64_exclude` | 空 | 把这些范围内的 AAAA 记录当作不存在；虚拟机没有 IPv6 互联网连接时设为 `::/0` |
 
-修改配置后，先运行 `sudo gate64 check` 检查，再运行 `sudo systemctl restart gate64` 生效。
+修改配置或升级 gate64 后，先运行 `sudo gate64 check` 检查配置和网关上已有的路由，再运行 `sudo systemctl restart gate64` 生效。
 
 ## 运维
 
@@ -259,7 +260,7 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 
 **gate64 拒绝启动，日志说 overlaps existing routes**
 
-地址池（`pool4`）或 NAT64 前缀与网关上已有的路由重叠了，例如某块网卡的网段落在地址池里。gate64 不会覆盖这些路由：请换一个不冲突的 `pool4` 或 `prefix`。比地址池更大的路由（例如默认路由）不算冲突。
+地址池（`pool4`）、NAT64 前缀或 NAT64 前缀以外的 `ipv6_addr` 与网关上已有的路由重叠了，例如某块网卡的网段落在地址池里。gate64 不会覆盖这些路由：请换一个不冲突的 `pool4`、`prefix` 或 `ipv6_addr`。比地址池更大的路由（例如默认路由）不算冲突。`sudo gate64 check` 也会报告这些冲突。
 
 **新的虚拟机访问时收到「地址不可达」**
 
