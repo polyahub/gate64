@@ -314,10 +314,15 @@ func (c *Config) finish() error {
 		if err != nil {
 			return fmt.Errorf("dns64_listen: %w", err)
 		}
-		if host != "" {
-			if a, err := netip.ParseAddr(host); err != nil || !a.Is6() || a.Is4In6() {
-				return fmt.Errorf("dns64_listen: %q is not an IPv6 address (DNS64 serves IPv6 clients)", host)
-			}
+		a, err := netip.ParseAddr(host)
+		if err != nil || !a.Is6() || a.Is4In6() {
+			return fmt.Errorf("dns64_listen: %q is not an IPv6 address (DNS64 serves IPv6 clients)", host)
+		}
+		if a.IsUnspecified() || a.Zone() != "" {
+			// A wildcard socket answers from whatever address routing
+			// picks, which clients drop on hosts with several addresses;
+			// the firewall also guards the listen addresses only.
+			return fmt.Errorf("dns64_listen: %q: listen on a specific IPv6 address of the gateway", l)
 		}
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 1 || n > 65535 {

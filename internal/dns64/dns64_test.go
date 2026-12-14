@@ -60,12 +60,13 @@ const (
 	fTC = 0x0200
 	fRD = 0x0100
 	fRA = 0x0080
+	fAD = 0x0020
 )
 
 func name(m []byte, off int) (string, int) {
 	var labels []string
 	end := -1
-	for hops := 0; hops < 100; hops++ {
+	for hops := 0; hops < 256; hops++ {
 		l := int(m[off])
 		switch {
 		case l == 0:
@@ -312,6 +313,43 @@ func (u *upstream) answer(q []byte, tcp bool) [][]byte {
 		} else if qtype == A {
 			a(qptr, "192.0.2.6")
 		}
+	case "soa.example.": // negative answer with an SOA: MINIMUM 60, TTL 3600
+		if qtype == A {
+			a(qptr, "192.0.2.7")
+		} else if qtype == AAAA {
+			soa := []byte{2, 'n', 's', 0xc0, 12, 2, 'h', 'm', 0xc0, 12}
+			for _, v := range []uint32{1, 7200, 900, 1209600, 60} {
+				soa = binary.BigEndian.AppendUint32(soa, v)
+			}
+			resp = append(resp, qptr...)
+			resp = binary.BigEndian.AppendUint16(resp, 6)
+			resp = binary.BigEndian.AppendUint16(resp, 1)
+			resp = binary.BigEndian.AppendUint32(resp, 3600)
+			resp = binary.BigEndian.AppendUint16(resp, uint16(len(soa)))
+			resp = append(resp, soa...)
+			binary.BigEndian.PutUint16(resp[8:], 1)
+		}
+	case "longttl.example.":
+		if qtype == A {
+			rr(qptr, A, 86400, netip.MustParseAddr("192.0.2.9").AsSlice())
+		}
+	case "ad.example.": // validated by the upstream
+		resp[3] |= 0x20
+		if qtype == A {
+			a(qptr, "192.0.2.8")
+		}
+	case "refused.example.": // an error without the question
+		return [][]byte{{q[0], q[1], 0x80 | q[2]&0x79, 0x85, 0, 0, 0, 0, 0, 0, 0, 0}}
+	case "noqr.example.": // not a response
+		resp[2] &^= 0x80
+	case "huge.example.":
+		if !tcp {
+			resp[2] |= 0x02
+		} else if qtype == A {
+			for i := range 2400 {
+				a(qptr, fmt.Sprintf("10.%d.%d.%d", 100+i/65536, i/256%256, i%256))
+			}
+		}
 	case "big.example.":
 		if qtype == A {
 			for i := 1; i <= 40; i++ {
@@ -386,7 +424,8 @@ func TestHandle(t *testing.T) {
 		{"filtered.example", 28, 0, "filtered.example. AAAA 64:ff9b::c000:204"},
 		{"onlyprivate.example", 28, 0, ""},
 		{"nx.example", 28, 3, ""},
-		{"servfail.example", 28, 2, ""},
+		// SERVFAIL for AAAA counts as no AAAA (RFC 6147 section 5.1.2).
+		{"servfail.example", 28, 0, "servfail.example. AAAA 64:ff9b::c000:205"},
 		{"v4only.example", 1, 0, "v4only.example. A 192.0.2.1"},
 		{"tc.example", 28, 0, "tc.example. AAAA 64:ff9b::c000:206"},
 		// The upstream answers in lower case; the question, and the names
@@ -434,8 +473,150 @@ func TestHandle(t *testing.T) {
 		t.Error("a truncated upstream answer must be retried over TCP")
 	}
 	st := s.Stats()
-	if st.Synthesized != 9 || st.Failures != 0 || st.Queries != 15 {
+	if st.Synthesized != 10 || st.Failures != 0 || st.Queries != 15 {
 		t.Errorf("stats %+v", st)
+	}
+}
+
+// RFC 6147 details of synthesized answers.
+func TestSynthesisDetails(t *testing.T) {
+	u := startUpstream(t)
+	s := newServer(t, u.addr)
+	s.cfg.Allowed = nil // huge.example uses 10/8
+	ttls := func(r message) []uint32 {
+		var out []uint32
+		for _, a := range r.answers {
+			out = append(out, a.ttl)
+		}
+		return out
+	}
+	// TTL: the SOA of the negative AAAA answer bounds it, else 600 seconds.
+	if r := parse(t, s.handle(buildQuery(1, "soa.example", 28, 0), false)); fmt.Sprint(ttls(r)) != "[60]" {
+		t.Errorf("TTL with an SOA of MINIMUM 60: %v", ttls(r))
+	}
+	if r := parse(t, s.handle(buildQuery(2, "longttl.example", 28, 0), false)); fmt.Sprint(ttls(r)) != "[600]" {
+		t.Errorf("TTL of an A record of 86400 s without SOA: %v", ttls(r))
+	}
+	// Synthesized data is not validated: AD is cleared.
+	if r := parse(t, s.handle(buildQuery(3, "ad.example", 28, 0), false)); r.has(fAD) || answerList(r) != "ad.example. AAAA 64:ff9b::c000:208" {
+		t.Errorf("AD %v, answers %q", r.has(fAD), answerList(r))
+	}
+	// A validating client (DO and CD) gets the upstream answer unchanged.
+	q := buildQuery(4, "v4only.example", 28, 1232)
+	q[3] |= 0x10        // CD
+	q[len(q)-4] |= 0x80 // DO, in the TTL field of the OPT record
+	if r := parse(t, s.handle(q, false)); len(r.answers) != 0 {
+		t.Errorf("synthesized for a client with DO and CD: %q", answerList(r))
+	}
+	// EDNS queries get an OPT record back, and the owner name is a
+	// pointer to the question.
+	syn := s.handle(buildQuery(5, "v4only.example", 28, 1232), false)
+	if binary.BigEndian.Uint16(syn[10:]) != 1 || !strings.HasSuffix(string(syn), string(optRR)) {
+		t.Errorf("no OPT record in the answer to an EDNS query: %x", syn)
+	}
+	qEnd := 12 + len("v4only.example") + 2 + 4
+	if syn[qEnd] != 0xc0 || syn[qEnd+1] != 12 {
+		t.Errorf("owner name not compressed: %x", syn[qEnd:qEnd+2])
+	}
+	// More records than fit in a message: cut, with TC set, never longer
+	// than 65535 bytes.
+	big := s.handle(buildQuery(6, "huge.example", 28, 0), true)
+	if r := parse(t, big); len(big) > 0xffff || !r.has(fTC) || len(r.answers) < 2000 {
+		t.Errorf("huge answer: %d bytes, TC %v, %d records", len(big), r.has(fTC), len(r.answers))
+	}
+	if writeTCPMsg(io.Discard, make([]byte, 0x10000)) == nil {
+		t.Error("a message longer than 65535 bytes was framed for TCP")
+	}
+}
+
+func TestOpcodesAndUpstreamReplies(t *testing.T) {
+	u := startUpstream(t)
+	s := newServer(t, u.addr)
+	// NOTIFY (and UPDATE...) are not forwarded.
+	q := buildQuery(1, "v4only.example", 6, 0)
+	q[2] = 4<<3 | q[2]&0x01
+	if r := parse(t, s.handle(q, false)); r.rcode != 4 {
+		t.Errorf("NOTIFY: rcode %d, want NOTIMP", r.rcode)
+	}
+	if u.count(false, "v4only.example.") != 0 {
+		t.Error("NOTIFY was forwarded upstream")
+	}
+	// An upstream error without the question is passed on, not dropped.
+	start := time.Now()
+	if r := parse(t, s.handle(buildQuery(2, "refused.example", 1, 0), false)); r.rcode != 5 || r.id != 2 {
+		t.Errorf("question-less REFUSED: rcode %d id %d", r.rcode, r.id)
+	}
+	if time.Since(start) > 400*time.Millisecond {
+		t.Error("question-less REFUSED only arrived after the timeout")
+	}
+	// A reply that is not a response (QR clear) is not accepted.
+	if r := parse(t, s.handle(buildQuery(3, "noqr.example", 1, 0), false)); r.rcode != 2 {
+		t.Errorf("reply without QR: rcode %d, want SERVFAIL", r.rcode)
+	}
+	// Names may have up to 127 labels.
+	long := strings.Repeat("a.", 100) + "example"
+	if r := parse(t, s.handle(buildQuery(4, long, 1, 0), false)); r.rcode != 3 {
+		t.Errorf("name with 101 labels: rcode %d, want the upstream's NXDOMAIN", r.rcode)
+	}
+}
+
+// One client network cannot take all the forwarder's capacity.
+func TestClientLimits(t *testing.T) {
+	// An upstream that never answers keeps every query in flight.
+	hole, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hole.Close()
+	s, err := New(Config{Listen: []string{"127.0.0.1:0"}, Upstreams: []string{hole.LocalAddr().String()},
+		Prefix: prefix, Timeout: time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	srv := s.Addrs()[0].String()
+
+	c, err := net.Dial("udp4", srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := range 40 {
+		c.Write(buildQuery(uint16(i), "v4only.example", 28, 0))
+	}
+	got := 0
+	c.SetReadDeadline(time.Now().Add(2500 * time.Millisecond))
+	buf := make([]byte, 512)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			break
+		}
+		got++
+	}
+	if got != maxUDPPerClient {
+		t.Errorf("%d answers to 40 queries in flight from one client, want %d", got, maxUDPPerClient)
+	}
+
+	var conns []net.Conn
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	for range maxTCPPerClient + 1 {
+		c, err := net.Dial("tcp4", srv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	last := conns[len(conns)-1]
+	last.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := last.Read(buf); err != io.EOF {
+		t.Errorf("TCP connection %d of one client: %v, want it closed", len(conns), err)
 	}
 }
 

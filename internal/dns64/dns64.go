@@ -63,6 +63,9 @@ type Server struct {
 	tcp []net.Listener
 	wg  sync.WaitGroup
 
+	udpClients, tcpClients *perClient
+	tcpConns               chan struct{} // bounds open TCP connections
+
 	queries, synthesized, failures atomic.Uint64
 	closed                         atomic.Bool
 }
@@ -84,7 +87,76 @@ func New(cfg Config, log *slog.Logger) (*Server, error) {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Server{cfg: cfg, log: log}, nil
+	return &Server{
+		cfg: cfg, log: log,
+		udpClients: newPerClient(maxUDPPerClient),
+		tcpClients: newPerClient(maxTCPPerClient),
+		tcpConns:   make(chan struct{}, maxTCPConns),
+	}, nil
+}
+
+// Resource limits: concurrent UDP queries in all, and per client network
+// (/64), open TCP connections in all and per client network.
+const (
+	maxUDPQueries   = 256
+	maxUDPPerClient = 32
+	maxTCPConns     = 64
+	maxTCPPerClient = 8
+)
+
+// perClient counts what each client network (an IPv6 /64, or an IPv4
+// address) holds.
+type perClient struct {
+	mu  sync.Mutex
+	n   map[[8]byte]int
+	max int
+}
+
+func newPerClient(max int) *perClient { return &perClient{n: map[[8]byte]int{}, max: max} }
+
+func clientKey(a net.Addr) [8]byte {
+	var ip net.IP
+	switch v := a.(type) {
+	case *net.UDPAddr:
+		ip = v.IP
+	case *net.TCPAddr:
+		ip = v.IP
+	}
+	var k [8]byte
+	if ip4 := ip.To4(); ip4 != nil {
+		copy(k[:], ip4)
+	} else if len(ip) == 16 {
+		copy(k[:], ip[:8])
+	}
+	return k
+}
+
+func (p *perClient) acquire(k [8]byte) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n[k] >= p.max {
+		return false
+	}
+	p.n[k]++
+	return true
+}
+
+func (p *perClient) release(k [8]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n[k]--; p.n[k] <= 0 {
+		delete(p.n, k)
+	}
+}
+
+// backoff returns the pause after a failed accept or read, doubling from
+// 5 ms up to a second, so that persistent errors (out of file descriptors)
+// do not spin a CPU.
+func backoff(d time.Duration) time.Duration {
+	if d == 0 {
+		return 5 * time.Millisecond
+	}
+	return min(2*d, time.Second)
 }
 
 // systemResolvers reads nameservers from a resolv.conf file.
@@ -201,28 +273,38 @@ func clientIsIPv6(a net.Addr) bool {
 
 func (s *Server) serveUDP(pc net.PacketConn) {
 	defer s.wg.Done()
-	sem := make(chan struct{}, 256) // bound concurrent queries
+	sem := make(chan struct{}, maxUDPQueries)
 	buf := make([]byte, 65535)
+	var delay time.Duration
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
 			if s.closed.Load() {
 				return
 			}
+			delay = backoff(delay)
+			time.Sleep(delay)
 			continue
 		}
+		delay = 0
 		if isV6Listener(pc.LocalAddr()) && !clientIsIPv6(from) {
 			continue
 		}
 		q := append([]byte(nil), buf[:n]...)
+		k := clientKey(from)
+		if !s.udpClients.acquire(k) {
+			s.failures.Add(1) // this client already has its share in flight
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 		default:
+			s.udpClients.release(k)
 			s.failures.Add(1)
 			continue
 		}
 		go func() {
-			defer func() { <-sem }()
+			defer func() { <-sem; s.udpClients.release(k) }()
 			resp := s.handle(q, false)
 			if resp == nil {
 				return
@@ -244,15 +326,32 @@ func isV6Listener(a net.Addr) bool {
 
 func (s *Server) serveTCP(ln net.Listener) {
 	defer s.wg.Done()
+	var delay time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if s.closed.Load() {
 				return
 			}
+			delay = backoff(delay)
+			time.Sleep(delay)
+			continue
+		}
+		delay = 0
+		k := clientKey(c.RemoteAddr())
+		if !s.tcpClients.acquire(k) {
+			c.Close()
+			continue
+		}
+		select {
+		case s.tcpConns <- struct{}{}:
+		default:
+			s.tcpClients.release(k)
+			c.Close()
 			continue
 		}
 		go func() {
+			defer func() { <-s.tcpConns; s.tcpClients.release(k) }()
 			defer c.Close()
 			for {
 				c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -287,6 +386,9 @@ func readTCPMsg(r io.Reader) ([]byte, error) {
 }
 
 func writeTCPMsg(w io.Writer, m []byte) error {
+	if len(m) > 0xffff {
+		return errors.New("message too long for TCP framing")
+	}
 	b := make([]byte, 2+len(m))
 	binary.BigEndian.PutUint16(b, uint16(len(m)))
 	copy(b[2:], m)
@@ -310,17 +412,34 @@ func (s *Server) handle(q []byte, overTCP bool) []byte {
 		}
 		return nil
 	}
+	if m.opcode != 0 {
+		// NOTIFY, UPDATE and the rest are not forwarded: the upstream
+		// would see them come from the gateway.
+		return errorResponse(q, rcodeNotImp)
+	}
 	resp, err := s.exchange(q, overTCP)
 	if err != nil {
 		s.failures.Add(1)
 		s.log.Debug("dns64 upstream failed", "err", err)
 		return errorResponse(q, rcodeServFail)
 	}
-	if m.qtype != typeAAAA || m.qclass != classIN || m.opcode != 0 {
+	if m.qtype != typeAAAA || m.qclass != classIN {
 		return resp
 	}
-	if rcode(resp) != rcodeNoError || hasUsableAAAA(resp, s.cfg.Exclude) {
+	if q[3]&flagCD != 0 && ednsDO(q) {
+		// A validating client: synthesized records would fail its
+		// validation, it synthesizes itself (RFC 6147 section 5.5).
 		return resp
+	}
+	switch rcode(resp) {
+	case rcodeNoError:
+		if hasUsableAAAA(resp, s.cfg.Exclude) {
+			return resp
+		}
+	case rcodeFormErr, rcodeServFail, rcodeNotImp, rcodeRefused:
+		// Treated as an empty answer (RFC 6147 section 5.1.2).
+	default:
+		return resp // NXDOMAIN and the rest
 	}
 	// No AAAA: look up A records and synthesize.
 	aq := append([]byte(nil), q...)
@@ -337,7 +456,7 @@ func (s *Server) handle(q []byte, overTCP bool) []byte {
 		// filter would otherwise drop.
 		allowed = func(a netip.Addr) bool { return ipv4OnlyAddr(a) || s.cfg.Allowed(a) }
 	}
-	syn, n, err := synthesize(q, m, aresp, s.cfg.Prefix, allowed)
+	syn, n, err := synthesize(q, m, resp, aresp, s.cfg.Prefix, allowed)
 	if err != nil || n == 0 {
 		return resp
 	}
@@ -385,7 +504,7 @@ func (s *Server) exchangeOne(up string, q []byte, useTCP bool) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			if n >= headerLen && binary.BigEndian.Uint16(buf) == id && sameQuestion(oq, buf[:n]) {
+			if binary.BigEndian.Uint16(buf) == id && isAnswerTo(oq, buf[:n]) {
 				resp = append([]byte(nil), buf[:n]...)
 				break
 			}
@@ -407,10 +526,15 @@ func (s *Server) exchangeOne(up string, q []byte, useTCP bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if binary.BigEndian.Uint16(r) != id || !sameQuestion(oq, r) {
+		if binary.BigEndian.Uint16(r) != id || !isAnswerTo(oq, r) {
 			return nil, errors.New("mismatched upstream response")
 		}
 		resp = r
+	}
+	if binary.BigEndian.Uint16(resp[4:]) == 0 {
+		// An error without the question (isAnswerTo): answer the client
+		// with that error and its own question.
+		return errorResponse(q, rcode(resp)), nil
 	}
 	binary.BigEndian.PutUint16(resp, clientID)
 	// Give the question back in the client's spelling: upstreams may change
@@ -436,10 +560,19 @@ const (
 	typeAAAA      = 28
 	typeOPT       = 41
 	classIN       = 1
+	typeSOA       = 6
 	flagTC        = 0x02 // in byte 2
+	flagAA        = 0x04 // in byte 2
+	flagAD        = 0x20 // in byte 3
+	flagCD        = 0x10 // in byte 3
 	rcodeNoError  = 0
 	rcodeFormErr  = 1
 	rcodeServFail = 2
+	rcodeNotImp   = 4
+	rcodeRefused  = 5
+	// noSOATTL caps synthesized TTLs when the AAAA answer carried no SOA
+	// (RFC 6147 section 5.1.7).
+	noSOATTL = 600
 )
 
 type query struct {
@@ -502,7 +635,8 @@ func readName(m []byte, off int) ([]byte, int, error) {
 	var name []byte
 	next := -1
 	for hops := 0; ; hops++ {
-		if off >= len(m) || hops > 64 {
+		// A name has at most 127 labels; pointers add hops, loops do not end.
+		if off >= len(m) || hops > 255 {
 			return nil, 0, errFormat
 		}
 		l := int(m[off])
@@ -641,42 +775,153 @@ func excluded(a netip.Addr, exclude []netip.Prefix) bool {
 	return false
 }
 
-// synthesize builds the answer to AAAA query q from the A response aresp.
-// It returns the message and the number of synthesized AAAA records.
-func synthesize(q []byte, m query, aresp []byte, prefix netip.Prefix, allowed func(netip.Addr) bool) ([]byte, int, error) {
+// synthesize builds the answer to AAAA query q from the A response aresp;
+// aaaa is the response to the AAAA query, whose SOA bounds the TTL. It
+// returns the message and the number of synthesized AAAA records.
+func synthesize(q []byte, m query, aaaa, aresp []byte, prefix netip.Prefix, allowed func(netip.Addr) bool) ([]byte, int, error) {
 	rrs, err := answers(aresp)
 	if err != nil {
 		return nil, 0, err
 	}
+	maxTTL := negativeTTL(aaaa)
 	out := make([]byte, headerLen, 512)
 	copy(out, aresp[:4])                                            // ID and flags of the A answer
 	binary.BigEndian.PutUint16(out[0:], binary.BigEndian.Uint16(q)) // client ID
-	out[2] &^= 0x04                                                 // clear AA: the data is synthesized
+	out[2] &^= flagAA                                               // the data is synthesized,
+	out[3] &^= flagAD                                               // and not validated
 	binary.BigEndian.PutUint16(out[4:], 1)
+	qname := q[headerLen:m.qtypeOff]
 	out = append(out, q[headerLen:m.qEnd]...) // original question
+	opt := hasOPT(q)
+	limit := 0xffff
+	if opt {
+		limit -= len(optRR)
+	}
 	count, synth := 0, 0
 	for _, r := range rrs {
+		owner := r.name
+		if equalFoldName(owner, qname) {
+			owner = []byte{0xc0, headerLen} // compressed: a pointer to the question
+		}
+		var rec []byte
 		switch {
 		case r.typ == typeCNAME:
 			target, _, err := readName(aresp, r.rdOff)
 			if err != nil {
 				return nil, 0, err
 			}
-			out = appendRR(out, r.name, typeCNAME, r.class, r.ttl, target)
-			count++
+			rec = appendRR(nil, owner, typeCNAME, r.class, r.ttl, target)
 		case r.typ == typeA && r.class == classIN && len(r.rdata) == 4:
 			a := netip.AddrFrom4([4]byte(r.rdata))
 			if allowed != nil && !allowed(a) {
 				continue
 			}
 			v6 := nat64.Embed(prefix, a).As16()
-			out = appendRR(out, r.name, typeAAAA, classIN, r.ttl, v6[:])
-			count++
+			rec = appendRR(nil, owner, typeAAAA, classIN, min(r.ttl, maxTTL), v6[:])
 			synth++
+		default:
+			continue
 		}
+		if len(out)+len(rec) > limit {
+			out[2] |= flagTC // no more fits in a DNS message
+			if r.typ == typeA {
+				synth--
+			}
+			break
+		}
+		out = append(out, rec...)
+		count++
 	}
 	binary.BigEndian.PutUint16(out[6:], uint16(count))
+	if opt {
+		out = append(out, optRR...)
+		binary.BigEndian.PutUint16(out[10:], 1)
+	}
 	return out, synth, nil
+}
+
+// optRR is the OPT record of synthesized answers to EDNS queries: UDP
+// payload size 1232, no flags, no options.
+var optRR = []byte{0, 0, typeOPT, 0x04, 0xd0, 0, 0, 0, 0, 0, 0}
+
+// equalFoldName compares two uncompressed wire-format names, ignoring
+// ASCII case.
+func equalFoldName(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if lower(a[i]) != lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sections walks the records of m after the question, calling fn with the
+// section (0 answer, 1 authority, 2 additional) of each. It stops at
+// malformed data.
+func sections(m []byte, fn func(section int, typ, class uint16, ttl uint32, rdata []byte)) {
+	if len(m) < headerLen {
+		return
+	}
+	off := headerLen
+	for range int(binary.BigEndian.Uint16(m[4:])) {
+		var err error
+		if off, err = skipName(m, off); err != nil {
+			return
+		}
+		off += 4
+	}
+	counts := [3]int{int(binary.BigEndian.Uint16(m[6:])), int(binary.BigEndian.Uint16(m[8:])), int(binary.BigEndian.Uint16(m[10:]))}
+	for sec, n := range counts {
+		for range n {
+			var err error
+			if off, err = skipName(m, off); err != nil || off+10 > len(m) {
+				return
+			}
+			rdl := int(binary.BigEndian.Uint16(m[off+8:]))
+			if off+10+rdl > len(m) {
+				return
+			}
+			fn(sec, binary.BigEndian.Uint16(m[off:]), binary.BigEndian.Uint16(m[off+2:]), binary.BigEndian.Uint32(m[off+4:]), m[off+10:off+10+rdl])
+			off += 10 + rdl
+		}
+	}
+}
+
+// negativeTTL returns how long the absence of AAAA records may be cached:
+// the SOA in the authority section of the AAAA answer (the smaller of its
+// TTL and MINIMUM, RFC 2308), or 600 seconds without one (RFC 6147
+// section 5.1.7).
+func negativeTTL(aaaa []byte) uint32 {
+	ttl := uint32(noSOATTL)
+	sections(aaaa, func(sec int, typ, _ uint16, rrTTL uint32, rdata []byte) {
+		if sec == 1 && typ == typeSOA && len(rdata) >= 22 {
+			ttl = min(rrTTL, binary.BigEndian.Uint32(rdata[len(rdata)-4:]))
+		}
+	})
+	return ttl
+}
+
+// hasOPT reports whether message m carries an EDNS OPT record.
+func hasOPT(m []byte) bool {
+	found := false
+	sections(m, func(sec int, typ, _ uint16, _ uint32, _ []byte) {
+		found = found || sec == 2 && typ == typeOPT
+	})
+	return found
+}
+
+// ednsDO reports whether query q sets the EDNS DO (DNSSEC OK) flag.
+func ednsDO(q []byte) bool {
+	do := false
+	sections(q, func(sec int, typ, _ uint16, ttl uint32, _ []byte) {
+		if sec == 2 && typ == typeOPT && ttl&0x8000 != 0 {
+			do = true
+		}
+	})
+	return do
 }
 
 func appendRR(b, name []byte, typ, class uint16, ttl uint32, rdata []byte) []byte {
@@ -688,6 +933,19 @@ func appendRR(b, name []byte, typ, class uint16, ttl uint32, rdata []byte) []byt
 	binary.BigEndian.PutUint16(h[8:], uint16(len(rdata)))
 	b = append(b, h[:]...)
 	return append(b, rdata...)
+}
+
+// isAnswerTo reports whether reply answers query q: a response (QR) with
+// the same opcode, and the same question, or none for an error (some
+// servers send FORMERR, NOTIMP or REFUSED without the question).
+func isAnswerTo(q, reply []byte) bool {
+	if len(reply) < headerLen || reply[2]&0x80 == 0 || (reply[2]>>3)&0xf != (q[2]>>3)&0xf {
+		return false
+	}
+	if binary.BigEndian.Uint16(reply[4:]) == 0 {
+		return rcode(reply) != rcodeNoError
+	}
+	return sameQuestion(q, reply)
 }
 
 // sameQuestion reports whether two messages carry the same question.

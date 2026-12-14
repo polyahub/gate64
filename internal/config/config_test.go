@@ -79,6 +79,8 @@ func TestInvalid(t *testing.T) {
 		"admin_listen = nonsense",
 		"state_dir = relative",
 		"dns64_listen = 0.0.0.0:53",
+		"dns64_listen = [::]:53",
+		"dns64_listen = :53",
 		"dns64_exclude = 10.0.0.0/8",
 		"dns64_exclude = 2001:db8::/129",
 		"dns64_listen = [::1]:53 [::2]:5353",
