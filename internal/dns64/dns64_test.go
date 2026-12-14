@@ -560,6 +560,30 @@ func TestOpcodesAndUpstreamReplies(t *testing.T) {
 	}
 }
 
+// Start can be retried after a listen address could not be bound.
+func TestStartRetry(t *testing.T) {
+	busy, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := busy.LocalAddr().String()
+	s, err := New(Config{Listen: []string{addr}, Upstreams: []string{"127.0.0.1:1"}, Prefix: prefix}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Start(); err == nil {
+		t.Fatal("Start on a busy port succeeded")
+	}
+	busy.Close()
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start after the port was freed: %v", err)
+	}
+	if len(s.Addrs()) != 1 {
+		t.Fatalf("listening on %v", s.Addrs())
+	}
+}
+
 // One client network cannot take all the forwarder's capacity.
 func TestClientLimits(t *testing.T) {
 	// An upstream that never answers keeps every query in flight.

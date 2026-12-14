@@ -49,6 +49,7 @@ type Settings struct {
 	WAN      string       // optional: only masquerade out of this interface
 	MSSClamp bool         // clamp TCP MSS to the route MTU on the TUN device
 	DNSPort  int          // if > 0, apply the whitelist to DNS64 queries on this port
+	DNSAddrs []netip.Addr // the DNS64 listen addresses
 	// NewSourcesPerMAC is how many new source addresses a client admitted
 	// by a MAC or binding rule may use per hour, in a burst; 0: no limit.
 	NewSourcesPerMAC int
@@ -123,6 +124,50 @@ func (p Policy) Allows(ip netip.Addr, mac net.HardwareAddr) bool {
 		}
 	}
 	return false
+}
+
+// Matcher returns a function equivalent to p.Allows that takes constant
+// time per client instead of time proportional to the number of rules.
+func (p Policy) Matcher() func(ip netip.Addr, mac net.HardwareAddr) bool {
+	if !p.Enabled {
+		return func(netip.Addr, net.HardwareAddr) bool { return true }
+	}
+	byLen := map[int]map[netip.Prefix]bool{} // IPv6 rules by prefix length
+	for _, pf := range p.IPv6 {
+		pf = pf.Masked()
+		if byLen[pf.Bits()] == nil {
+			byLen[pf.Bits()] = map[netip.Prefix]bool{}
+		}
+		byLen[pf.Bits()][pf] = true
+	}
+	macs := map[string]bool{}
+	for _, m := range p.MACs {
+		macs[m.String()] = true
+	}
+	binds := map[string][]netip.Prefix{}
+	for _, b := range p.Binds {
+		binds[b.MAC.String()] = append(binds[b.MAC.String()], b.Prefix.Masked())
+	}
+	return func(ip netip.Addr, mac net.HardwareAddr) bool {
+		for bits, set := range byLen {
+			if pf, err := ip.Prefix(bits); err == nil && set[pf] {
+				return true
+			}
+		}
+		if mac == nil {
+			return false
+		}
+		k := mac.String()
+		if macs[k] {
+			return true
+		}
+		for _, pf := range binds[k] {
+			if pf.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // Denied is a client recently refused by the whitelist.
@@ -440,8 +485,14 @@ func RenderSetup(s Settings, p Policy) string {
 	// (e.g. 64:ff9b::<gateway IPv4>), only receive replies.
 	w("\t\tiifname %s ct state established,related accept", tun)
 	w("\t\tiifname %s counter drop", tun)
-	if s.DNSPort > 0 {
-		w("\t\tmeta nfproto ipv6 meta l4proto { tcp, udp } th dport %d jump guard", s.DNSPort)
+	if s.DNSPort > 0 && len(s.DNSAddrs) > 0 {
+		// Only DNS64, and not the host's own queries: other DNS services of
+		// the host are none of the whitelist's business.
+		addrs := make([]string, len(s.DNSAddrs))
+		for i, a := range s.DNSAddrs {
+			addrs[i] = a.String()
+		}
+		w("\t\tiifname != \"lo\" ip6 daddr { %s } meta l4proto { tcp, udp } th dport %d jump guard", strings.Join(addrs, ", "), s.DNSPort)
 	}
 	w("\t}")
 	w("\tchain forward {")

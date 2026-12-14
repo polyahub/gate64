@@ -120,7 +120,10 @@ func cmdRun(args []string) error {
 			}
 		}
 	}()
-	return g.Run(ctx)
+	err = g.Run(ctx)
+	signal.Stop(hup)
+	close(hup)
+	return err
 }
 
 func cmdPasswd(args []string) error {

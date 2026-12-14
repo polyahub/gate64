@@ -100,9 +100,10 @@ const (
 	DropHopLimit
 	DropFragment
 	DropLoop
-	DropSpoofed  // ICMPv6 error about traffic of another client
-	DropInternal // the translator failed on the packet (see Recover)
-	DropQuota    // the client's /64 holds its share of the pool
+	DropSpoofed    // ICMPv6 error about traffic of another client
+	DropInternal   // the translator failed on the packet (see Recover)
+	DropQuota      // the client's /64 holds its share of the pool
+	DropNoFirewall // the firewall table is missing: everything is dropped
 	numDropReasons
 )
 
@@ -119,6 +120,7 @@ var dropNames = [numDropReasons]string{
 	DropSpoofed:       "spoofed_error",
 	DropInternal:      "internal_error",
 	DropQuota:         "prefix_quota",
+	DropNoFirewall:    "firewall_missing",
 }
 
 func (r DropReason) String() string {

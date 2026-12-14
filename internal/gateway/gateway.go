@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,8 +59,10 @@ type Gateway struct {
 	dns     *dns64.Server
 	started time.Time
 
-	fwMu    sync.Mutex // serializes firewall operations
-	fwError atomic.Value
+	fwMu     sync.Mutex // serializes firewall operations
+	fwError  atomic.Value
+	fwClosed bool        // the table was removed at shutdown (fwMu)
+	fwReady  atomic.Bool // the table is in place: traffic may pass
 }
 
 // New prepares a gateway; it does not touch the system yet.
@@ -104,6 +108,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 		WAN:      cfg.WANInterface,
 		MSSClamp: cfg.MSSClamp,
 		DNSPort:  cfg.DNS64Port(),
+		DNSAddrs: cfg.DNS64Addrs(),
 
 		NewSourcesPerMAC: cfg.NewSourcesPerMAC,
 	})
@@ -179,38 +184,107 @@ func (g *Gateway) revoke(p firewall.Policy) {
 		return
 	}
 	neigh, _ := netcfg.Neighbors()
+	allows := p.Matcher()
 	n := g.pool.Revoke(func(ip netip.Addr) bool {
 		var mac net.HardwareAddr
 		if s, ok := neigh[ip]; ok {
 			mac, _ = net.ParseMAC(s)
 		}
-		return p.Allows(ip, mac)
+		return allows(ip, mac)
 	})
 	if n > 0 {
 		g.log.Info("revoked address mappings of clients no longer whitelisted", "count", n)
 	}
 }
 
-// Reload rebuilds the firewall table from the stored whitelist.
+// Reload rebuilds the firewall table from the stored whitelist. A whitelist
+// change committed while the table is rebuilt (and possibly overwritten by
+// the older policy) is applied afterwards. Once Run has removed the table,
+// Reload does nothing.
 func (g *Gateway) Reload() error {
-	p := g.store.Policy()
-	g.fwMu.Lock()
-	err := g.fw.Setup(p)
-	g.setFWError(err)
-	g.fwMu.Unlock()
-	if err == nil {
+	for range 3 {
+		p, v := g.store.PolicyVersion()
+		g.fwMu.Lock()
+		if g.fwClosed {
+			g.fwMu.Unlock()
+			return nil
+		}
+		err := g.fw.Setup(p)
+		g.setFWError(err)
+		g.fwMu.Unlock()
+		if err != nil {
+			return err
+		}
+		g.fwReady.Store(true)
 		g.revoke(p)
+		if _, now := g.store.PolicyVersion(); now == v {
+			return nil
+		}
 	}
-	return err
+	return nil
 }
 
-// Run starts the gateway and blocks until ctx is cancelled or a component
-// fails. On return the firewall table is removed and the TUN device, with
-// its routes, is gone.
+// tableChanged checks whether gate64's table is still there, after the
+// kernel reported its deletion or periodically. Without the table there is
+// no whitelist and no masquerading, so all traffic is dropped until it is
+// re-created.
+func (g *Gateway) tableChanged() {
+	g.fwMu.Lock()
+	gone := !g.fwClosed && !g.fw.Exists() // Setup itself deletes and re-creates it in one transaction
+	g.fwMu.Unlock()
+	if !gone {
+		return
+	}
+	g.fwReady.Store(false)
+	g.log.Warn("the nftables table was deleted (firewall reload?); dropping all traffic until it is re-created")
+	if err := g.Reload(); err != nil {
+		g.log.Error("could not re-create the nftables table", "err", err)
+	}
+}
+
+// forgetLostMappings deletes the kernel's connections of pool addresses that
+// have no mapping. After a crash, or with a mappings file that could not be
+// read, the kernel may still track connections of clients whose mapping was
+// lost; a new client given such an address would receive their replies.
+func (g *Gateway) forgetLostMappings() {
+	n, err := conntrack.DeleteMatching(func(a netip.Addr) bool {
+		return g.cfg.Pool4.Contains(a) && !g.pool.Owned(a)
+	})
+	if err != nil {
+		g.log.Warn("could not delete stale connections of pool addresses", "err", err)
+	} else if n > 0 {
+		g.log.Info("deleted connections of pool addresses without a mapping (left by an unclean stop)", "count", n)
+	}
+}
+
+// checkReuseAfter warns when mapping_reuse_after does not outlast the
+// kernel's timeout for idle TCP connections.
+func (g *Gateway) checkReuseAfter() {
+	b, err := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established")
+	if err != nil {
+		return
+	}
+	sec, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return
+	}
+	if est := time.Duration(sec) * time.Second; g.cfg.MappingReuseAfter <= est {
+		g.log.Warn("mapping_reuse_after is not longer than the kernel's timeout for idle TCP connections: a reused pool address may receive packets for its previous owner",
+			"mapping_reuse_after", g.cfg.MappingReuseAfter, "nf_conntrack_tcp_timeout_established", est)
+	}
+}
+
+// Run starts the gateway and blocks until ctx is cancelled or the
+// translation loop fails. On return the firewall table is removed and the
+// TUN device, with its routes, is gone. The admin backend and DNS64 are not
+// essential: when they cannot start (an address not configured yet, say),
+// they are retried while the gateway forwards traffic.
 func (g *Gateway) Run(ctx context.Context) error {
 	g.started = time.Now()
+	adminOK := true
 	if err := g.ensureAdmin(); err != nil {
-		return fmt.Errorf("admin account: %w", err)
+		g.log.Error("the admin account cannot be used; the admin backend stays off", "err", err)
+		adminOK = false
 	}
 	mappingsPath := filepath.Join(g.cfg.StateDir, MappingsFile)
 	if n, err := g.pool.Load(mappingsPath); err != nil {
@@ -223,6 +297,26 @@ func (g *Gateway) Run(ctx context.Context) error {
 	if err := g.pool.Save(mappingsPath, false); err != nil {
 		g.log.Warn("could not save address mappings", "err", err)
 	}
+	// On every way out; by then the translation loop has stopped.
+	defer func() {
+		if err := g.pool.Save(mappingsPath, true); err != nil {
+			g.log.Warn("could not save address mappings", "err", err)
+		}
+	}()
+
+	routes := []netip.Prefix{g.cfg.Pool4, g.cfg.Prefix}
+	if !g.cfg.Prefix.Contains(g.cfg.Addr6) {
+		routes = append(routes, netip.PrefixFrom(g.cfg.Addr6, 128))
+	}
+	for _, r := range routes {
+		c, err := netcfg.RouteConflicts(r, g.cfg.TunName)
+		if err != nil {
+			return fmt.Errorf("routes: %w", err)
+		}
+		if len(c) > 0 {
+			return fmt.Errorf("%v overlaps existing routes (%s): choose another pool4 or prefix", r, strings.Join(c, ", "))
+		}
+	}
 
 	// The whitelist must be in force before the TUN device gets a packet.
 	// The rules match the device by name, so the table can come first.
@@ -232,10 +326,14 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer func() {
 		g.fwMu.Lock()
 		defer g.fwMu.Unlock()
+		g.fwClosed = true
+		g.fwReady.Store(false)
 		if err := g.fw.Teardown(); err != nil {
 			g.log.Error("could not remove the nftables table", "err", err)
 		}
 	}()
+	g.forgetLostMappings()
+	g.checkReuseAfter()
 
 	dev, err := tun.Open(g.cfg.TunName)
 	if err != nil {
@@ -244,10 +342,6 @@ func (g *Gateway) Run(ctx context.Context) error {
 	defer dev.Close()
 	if err := netcfg.LinkUp(dev.Name(), g.cfg.TunMTU); err != nil {
 		return err
-	}
-	routes := []netip.Prefix{g.cfg.Pool4, g.cfg.Prefix}
-	if !g.cfg.Prefix.Contains(g.cfg.Addr6) {
-		routes = append(routes, netip.PrefixFrom(g.cfg.Addr6, 128))
 	}
 	for _, r := range routes {
 		if err := netcfg.ReplaceRoute(dev.Name(), r); err != nil {
@@ -273,45 +367,32 @@ func (g *Gateway) Run(ctx context.Context) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 4)
+	errc := make(chan error, 1)
 	var wg sync.WaitGroup
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	start := func(f func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f()
+		}()
+	}
+	start(func() {
 		if err := g.forward(dev); err != nil && ctx.Err() == nil {
 			errc <- fmt.Errorf("translator: %w", err)
 		}
-	}()
-
-	var srv *http.Server
-	if g.cfg.AdminListen != "" {
-		srv, err = g.startAdmin(errc)
-		if err != nil {
-			cancel()
-			dev.Close()
-			wg.Wait()
-			return err
-		}
+	})
+	if g.cfg.AdminListen != "" && adminOK {
+		start(func() { g.runAdmin(ctx) })
 	}
 	if g.dns != nil {
-		if err := g.dns.Start(); err != nil {
-			cancel()
-			dev.Close()
-			wg.Wait()
-			if srv != nil {
-				srv.Close()
-			}
-			return fmt.Errorf("dns64: %w", err)
-		}
-		g.log.Info("DNS64 started", "listen", g.cfg.DNS64Listen, "upstream", g.dns.Upstreams())
+		start(func() { g.runDNS64(ctx) })
 	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		g.housekeeping(ctx, mappingsPath)
-	}()
+	start(func() { g.housekeeping(ctx, mappingsPath) })
+	start(func() {
+		if err := g.fw.Watch(ctx, g.tableChanged); err != nil {
+			g.log.Warn("no notifications of nftables changes; the table is checked every 15 seconds", "err", err)
+		}
+	})
 
 	var runErr error
 	select {
@@ -320,21 +401,60 @@ func (g *Gateway) Run(ctx context.Context) error {
 		g.log.Error("stopping after a failure", "err", runErr)
 	}
 	cancel()
-	if srv != nil {
-		sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = srv.Shutdown(sctx)
-		scancel()
-	}
-	if g.dns != nil {
-		g.dns.Close()
-	}
 	dev.Close()
 	wg.Wait()
-	if err := g.pool.Save(mappingsPath, true); err != nil {
-		g.log.Warn("could not save address mappings", "err", err)
-	}
 	g.log.Info("gate64 stopped")
 	return runErr
+}
+
+// retryEvery is how often the admin backend and DNS64 are retried.
+const retryEvery = 5 * time.Second
+
+// runAdmin serves the admin backend until ctx is done, starting it again
+// when it cannot listen.
+func (g *Gateway) runAdmin(ctx context.Context) {
+	for {
+		srv, ln, err := g.listenAdmin()
+		if err == nil {
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(ln) }()
+			select {
+			case <-ctx.Done():
+				sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = srv.Shutdown(sctx)
+				scancel()
+				<-done
+				return
+			case err = <-done:
+			}
+		}
+		g.log.Error("admin backend unavailable, trying again", "err", err, "in", retryEvery)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retryEvery):
+		}
+	}
+}
+
+// runDNS64 runs DNS64 until ctx is done, retrying when its addresses
+// cannot be bound yet.
+func (g *Gateway) runDNS64(ctx context.Context) {
+	defer g.dns.Close()
+	for {
+		err := g.dns.Start()
+		if err == nil {
+			g.log.Info("DNS64 started", "listen", g.cfg.DNS64Listen, "upstream", g.dns.Upstreams())
+			<-ctx.Done()
+			return
+		}
+		g.log.Error("DNS64 unavailable, trying again", "err", err, "in", retryEvery)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retryEvery):
+		}
+	}
 }
 
 // packetDevice is the TUN device as the translation loop uses it.
@@ -361,6 +481,11 @@ func (g *Gateway) forward(dev packetDevice) error {
 			}
 			return err
 		}
+		if !g.fwReady.Load() {
+			// No table: no whitelist and no masquerading.
+			g.stats.Drop(nat64.DropNoFirewall)
+			continue
+		}
 		g.translate(buf[:n], emit, &lastPanic)
 	}
 }
@@ -384,7 +509,8 @@ func (g *Gateway) translate(pkt []byte, emit func([]byte), lastPanic *time.Time)
 	g.tr.Translate(pkt, emit)
 }
 
-func (g *Gateway) startAdmin(errc chan<- error) (*http.Server, error) {
+// listenAdmin prepares the admin server and opens its listener.
+func (g *Gateway) listenAdmin() (*http.Server, net.Listener, error) {
 	h := web.New(web.Options{
 		Store:               g.store,
 		Admin:               g.admin,
@@ -403,26 +529,21 @@ func (g *Gateway) startAdmin(errc chan<- error) (*http.Server, error) {
 	}
 	ln, err := net.Listen("tcp", g.cfg.AdminListen)
 	if err != nil {
-		return nil, fmt.Errorf("admin listener: %w", err)
+		return nil, nil, fmt.Errorf("admin listener: %w", err)
 	}
 	scheme := "http"
 	if g.cfg.AdminTLSCert != "" {
 		cert, err := tls.LoadX509KeyPair(g.cfg.AdminTLSCert, g.cfg.AdminTLSKey)
 		if err != nil {
 			ln.Close()
-			return nil, fmt.Errorf("admin TLS: %w", err)
+			return nil, nil, fmt.Errorf("admin TLS: %w", err)
 		}
 		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 		ln = tls.NewListener(ln, srv.TLSConfig)
 		scheme = "https"
 	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errc <- fmt.Errorf("admin server: %w", err)
-		}
-	}()
 	g.log.Info("admin backend listening", "url", scheme+"://"+ln.Addr().String()+"/")
-	return srv, nil
+	return srv, ln, nil
 }
 
 // housekeeping re-creates the firewall table if something removed it and
@@ -437,11 +558,10 @@ func (g *Gateway) housekeeping(ctx context.Context, mappingsPath string) {
 		case <-ctx.Done():
 			return
 		case <-fwTick.C:
-			g.fwMu.Lock()
-			exists := g.fw.Exists()
-			g.fwMu.Unlock()
-			if !exists {
-				g.log.Warn("the nftables table disappeared (firewall reload?); re-creating it")
+			// Watch reports deletions at once; this also covers lost
+			// notifications and failed re-creations.
+			g.tableChanged()
+			if !g.fwReady.Load() {
 				if err := g.Reload(); err != nil {
 					g.log.Error("could not re-create the nftables table", "err", err)
 				}
@@ -529,6 +649,12 @@ func (g *Gateway) Status() web.Status {
 		s.Firewall.Error = err.Error()
 	} else if e, _ := g.fwError.Load().(string); e != "" {
 		s.Firewall.OK, s.Firewall.Error = false, e
+	}
+	if !g.fwReady.Load() {
+		s.Firewall.OK = false
+		if s.Firewall.Error == "" {
+			s.Firewall.Error = "nftables 表缺失，正在重建；在此期间所有流量都被丢弃"
+		}
 	}
 	if g.dns != nil {
 		st := g.dns.Stats()

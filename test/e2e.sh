@@ -376,6 +376,7 @@ set_rules '{"ipv6": "2001:db8:1::/64", "note": "vm1 subnet"}'
 check "A-only name gets a synthesized AAAA" py vm1 dns 2001:db8:1::1 www.v4only.test 64:ff9b::198.51.100.2
 check "existing AAAA records are passed through" py vm1 dns 2001:db8:1::1 dual.test 2001:db8:99::1
 check "the whitelist applies to DNS64 too (vm2 gets no answer)" py vm2 dns-blocked 2001:db8:2::1 www.v4only.test
+check "the gateway's own queries to DNS64 need no whitelist rule" py gw dns 2001:db8:2::1 www.v4only.test 64:ff9b::198.51.100.2
 
 # ---------------------------------------------------------------------
 log "the nftables table is restored if something deletes it"
@@ -436,6 +437,27 @@ wait "$dl" 2>/dev/null || true
 check "vm1 gets a new mapping and passes" env SRC=2001:db8:1::10 ip netns exec g64-vm1 python3 "$HELPER" udp-echo "$DST" 64
 check "the release is in the audit log" bash -c "ip netns exec g64-gw python3 '$HELPER' api '$API' '$STATE' GET /api/audit | grep -q mapping.release"
 
+# ---------------------------------------------------------------------
+log "after a crash"
+# vm1 gets a mapping for ::11 right before gate64 is killed: it is not saved.
+set_rules '{"ipv6": "2001:db8:1::/64", "note": "vm1 subnet"}'
+check "vm1 from 2001:db8:1::11 passes" env SRC=2001:db8:1::11 ip netns exec g64-vm1 python3 "$HELPER" udp-echo "$DST" 64
+v4c=$(api GET /api/mappings | json '[m["ipv4"] for m in d["mappings"] if m["ipv6"] == "2001:db8:1::11"][0]')
+[ "$(py gw ct-count "$v4c")" -gt 0 ] || fail "no connection of $v4c in the kernel"
+kill -KILL "$GWPID"
+wait "$GWPID" 2>/dev/null || true
+GWPID=
+nsx gw nft list table inet gate64 >/dev/null 2>&1 || fail "the crash did not leave the table behind"
+start_gw
+ok "gate64 starts again after being killed, taking over the table it left"
+if api GET /api/mappings | json '[m for m in d["mappings"] if m["ipv6"] == "2001:db8:1::11"][0]' >/dev/null 2>&1; then
+	ok "the mapping of ::11 had been saved before the crash (connections kept)"
+else
+	[ "$(py gw ct-count "$v4c")" = 0 ] || fail "connections of $v4c, whose mapping was lost, are still in the kernel"
+	ok "the kernel's connections of $v4c, whose mapping was lost in the crash, were deleted"
+fi
+check "vm1 from 2001:db8:1::11 passes again" env SRC=2001:db8:1::11 ip netns exec g64-vm1 python3 "$HELPER" udp-echo "$DST" 64
+
 log "stop"
 stop_gw
 check_clean
@@ -452,5 +474,17 @@ grep -q "not created by gate64" "$WORK/gate64.log" || fail "the log does not say
 if nsx gw ip link show nat64 >/dev/null 2>&1; then fail "the TUN device was created"; fi
 ok "gate64 refuses to start, explains why and leaves the table alone"
 nsx gw nft delete table inet gate64
+
+# ---------------------------------------------------------------------
+log "routes that the pool would take over"
+nsx gw ip route add 198.18.1.0/24 dev wan0
+if ip netns exec g64-gw timeout 20 "$BIN" run -config "$WORK/gate64.conf" >>"$WORK/gate64.log" 2>&1; then
+	fail "gate64 started over a route inside its pool"
+fi
+grep -q "overlaps existing routes (198.18.1.0/24 dev wan0)" "$WORK/gate64.log" || fail "the log does not name the conflicting route"
+[ -n "$(nsx gw ip -4 route show 198.18.1.0/24)" ] || fail "the conflicting route was removed"
+if nsx gw nft list table inet gate64 >/dev/null 2>&1; then fail "a table was left behind"; fi
+ok "gate64 refuses to start over a route inside its pool and leaves it alone"
+nsx gw ip route del 198.18.1.0/24 dev wan0
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$PASS"

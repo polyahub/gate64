@@ -80,6 +80,11 @@ func TestInvalid(t *testing.T) {
 		"state_dir = relative",
 		"dns64_listen = 0.0.0.0:53",
 		"dns64_listen = [::]:53",
+		"ipv6_addr = ::",
+		"ipv6_addr = ff02::1",
+		"ipv6_addr = fe80::1",
+		"ipv6_addr = 64:ff9b::808:808", // would stand for 8.8.8.8
+		"mapping_reuse_after = 2m",
 		"admin_hostnames = gw.example, bad_name",
 		"admin_hostnames = *.example",
 		"dns64_listen = :53",

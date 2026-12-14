@@ -59,6 +59,7 @@ type Server struct {
 	cfg Config
 	log *slog.Logger
 
+	mu  sync.Mutex // guards udp and tcp against Start and Close racing
 	udp []net.PacketConn
 	tcp []net.Listener
 	wg  sync.WaitGroup
@@ -201,19 +202,36 @@ func network(base, addr string) string {
 	return base
 }
 
-// Start opens the listeners.
+// Start opens the listeners. If one cannot be opened (its address is not
+// configured yet, say), none is kept and Start can be called again.
 func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return errors.New("dns64: closed")
+	}
+	if len(s.udp) > 0 {
+		return nil // already started
+	}
+	var pcs []net.PacketConn
+	var lns []net.Listener
 	for _, addr := range s.cfg.Listen {
 		pc, ln, err := listen(addr)
 		if err != nil {
-			s.Close()
+			for i := range pcs {
+				pcs[i].Close()
+				lns[i].Close()
+			}
 			return err
 		}
-		s.udp = append(s.udp, pc)
-		s.tcp = append(s.tcp, ln)
+		pcs = append(pcs, pc)
+		lns = append(lns, ln)
+	}
+	s.udp, s.tcp = pcs, lns
+	for i := range pcs {
 		s.wg.Add(2)
-		go s.serveUDP(pc)
-		go s.serveTCP(ln)
+		go s.serveUDP(pcs[i])
+		go s.serveTCP(lns[i])
 	}
 	return nil
 }
@@ -239,6 +257,8 @@ func listen(addr string) (net.PacketConn, net.Listener, error) {
 
 // Addrs returns the bound UDP addresses (useful with port 0).
 func (s *Server) Addrs() []net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []net.Addr
 	for _, pc := range s.udp {
 		out = append(out, pc.LocalAddr())
@@ -251,12 +271,14 @@ func (s *Server) Close() {
 	if s.closed.Swap(true) {
 		return
 	}
+	s.mu.Lock()
 	for _, pc := range s.udp {
 		pc.Close()
 	}
 	for _, ln := range s.tcp {
 		ln.Close()
 	}
+	s.mu.Unlock()
 	s.wg.Wait()
 }
 

@@ -80,6 +80,7 @@ func TestForwardSurvivesPanics(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil)), stats: stats, tr: tr}
+	g.fwReady.Store(true)
 	dev := &fakeDevice{in: [][]byte{udp6(boom), udp6(boom), udp6(client)}}
 	if err := g.forward(dev); err != nil {
 		t.Fatal(err)
@@ -89,5 +90,28 @@ func TestForwardSurvivesPanics(t *testing.T) {
 	}
 	if len(dev.out) != 1 || len(dev.out[0]) < 20 || dev.out[0][0]>>4 != 4 {
 		t.Fatalf("the packet after the panics was not translated: %d packets out", len(dev.out))
+	}
+}
+
+// Without the firewall table there is no whitelist and no masquerading:
+// nothing is translated.
+func TestForwardFailsClosed(t *testing.T) {
+	stats := new(nat64.Stats)
+	tr, err := nat64.New(nat64.Config{
+		Prefix: nat64.WellKnownPrefix,
+		Pool4:  netip.MustParsePrefix("198.18.0.0/16"),
+		Addr4:  netip.MustParseAddr("198.18.0.1"),
+		Addr6:  netip.MustParseAddr("64:ff9b::198.18.0.1"),
+	}, panicMapper{}, stats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil)), stats: stats, tr: tr}
+	dev := &fakeDevice{in: [][]byte{udp6(client), udp6(client)}}
+	if err := g.forward(dev); err != nil {
+		t.Fatal(err)
+	}
+	if len(dev.out) != 0 || stats.Dropped(nat64.DropNoFirewall) != 2 {
+		t.Fatalf("%d packets translated, %d counted as firewall_missing; want 0 and 2", len(dev.out), stats.Dropped(nat64.DropNoFirewall))
 	}
 }

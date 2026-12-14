@@ -250,3 +250,21 @@ func TestAuditCap(t *testing.T) {
 		t.Fatalf("audit log has %d entries", n)
 	}
 }
+
+func TestPolicyVersion(t *testing.T) {
+	s, _, _ := open(t)
+	_, v0 := s.PolicyVersion()
+	if _, _, err := s.Add([]Input{{IPv6: "2001:db8::1"}}, admin); err != nil {
+		t.Fatal(err)
+	}
+	p, v1 := s.PolicyVersion()
+	if v1 == v0 || len(p.IPv6) != 1 {
+		t.Fatalf("version %d -> %d after a change, policy %+v", v0, v1, p)
+	}
+	if _, _, err := s.Add([]Input{{IPv6: "not an address"}}, admin); err == nil {
+		t.Fatal("invalid input accepted")
+	}
+	if _, v2 := s.PolicyVersion(); v2 != v1 {
+		t.Fatal("version changed without a committed change")
+	}
+}

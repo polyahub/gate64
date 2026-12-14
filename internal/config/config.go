@@ -306,14 +306,21 @@ func (c *Config) finish() error {
 	if !c.Addr6.IsValid() {
 		c.Addr6 = nat64.Embed(c.Prefix, c.Addr4)
 	}
-	if !c.Addr6.Is6() || c.Addr6.Is4In6() {
-		return fmt.Errorf("ipv6_addr: %v is not an IPv6 address", c.Addr6)
+	if a := c.Addr6; !a.Is6() || a.Is4In6() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.Zone() != "" {
+		return fmt.Errorf("ipv6_addr: %v must be a unicast IPv6 address", c.Addr6)
+	}
+	if v4, ok := nat64.Extract(c.Prefix, c.Addr6); ok && v4 != c.Addr4 && !c.Pool4.Contains(v4) {
+		// Inside the prefix the address stands for an IPv4 host, which the
+		// translator would then answer for.
+		return fmt.Errorf("ipv6_addr: %v stands for the IPv4 address %v; use an address outside the NAT64 prefix or the default", c.Addr6, v4)
 	}
 	if c.FragMTU6 < 1280 || c.FragMTU6 > 65535 {
 		return fmt.Errorf("ipv6_frag_mtu: %d is out of range (1280-65535)", c.FragMTU6)
 	}
-	if c.MappingReuseAfter < time.Minute {
-		return fmt.Errorf("mapping_reuse_after: %v is too short", c.MappingReuseAfter)
+	if c.MappingReuseAfter < time.Hour {
+		// A reused address receives what the kernel still has for the
+		// previous owner: keep it longer than its connection timeouts.
+		return fmt.Errorf("mapping_reuse_after: %v is too short (at least 1h; the kernel keeps idle TCP connections for 5 days)", c.MappingReuseAfter)
 	}
 	if c.ICMPRate < 1 {
 		return fmt.Errorf("icmp_rate: must be positive")
@@ -374,6 +381,17 @@ func (c *Config) finish() error {
 		}
 	}
 	return nil
+}
+
+// DNS64Addrs returns the addresses DNS64 listens on.
+func (c *Config) DNS64Addrs() []netip.Addr {
+	var out []netip.Addr
+	for _, l := range c.DNS64Listen {
+		if ap, err := netip.ParseAddrPort(l); err == nil {
+			out = append(out, ap.Addr())
+		}
+	}
+	return out
 }
 
 // DNS64Port returns the port DNS64 listens on, or 0 if it is disabled.

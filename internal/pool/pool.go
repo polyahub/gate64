@@ -181,6 +181,15 @@ func (p *Pool) Len() int {
 	return len(p.by6)
 }
 
+// Owned reports whether pool address a belongs to a mapping or is
+// quarantined.
+func (p *Pool) Owned(a netip.Addr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, q := p.quarantine[a]
+	return q || p.by4[a] != nil
+}
+
 // Quarantined returns the number of released addresses that cannot be
 // allocated yet.
 func (p *Pool) Quarantined() int {
@@ -268,12 +277,32 @@ func (p *Pool) Map4(a netip.Addr) (netip.Addr, bool) {
 // connections for them). A revoked client that sends a packet through the
 // whitelist again gets its mapping back. Revoke returns the number of
 // newly revoked mappings.
+//
+// allowed is called without the pool's lock, which translation needs for
+// every packet: a large whitelist must not stop the traffic meanwhile.
 func (p *Pool) Revoke(allowed func(ipv6 netip.Addr) bool) int {
+	p.mu.Lock()
+	clients := make([]*entry, 0, len(p.by6))
+	for _, e := range p.by6 {
+		if !e.revoked {
+			clients = append(clients, e)
+		}
+	}
+	p.mu.Unlock()
+	var out []*entry
+	for _, e := range clients {
+		if !allowed(e.ipv6) {
+			out = append(out, e)
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := 0
-	for _, e := range p.by6 {
-		if !e.revoked && !allowed(e.ipv6) {
+	for _, e := range out {
+		// Skip mappings that were removed meanwhile, or whose client came
+		// back through the whitelist (Map6 cleared revoked on a newer
+		// entry).
+		if cur := p.by6[e.ipv6]; cur == e && !e.revoked {
 			e.revoked = true
 			n++
 		}

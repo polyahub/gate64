@@ -5,6 +5,7 @@ package firewall
 
 import (
 	"errors"
+	"math/rand"
 	"net"
 	"net/netip"
 	"os"
@@ -31,6 +32,7 @@ var testSettings = Settings{
 	Pool4:    pfx("198.18.0.0/16"),
 	MSSClamp: true,
 	DNSPort:  53,
+	DNSAddrs: []netip.Addr{netip.MustParseAddr("2001:db8:1::1"), netip.MustParseAddr("2001:db8:2::1")},
 }
 
 func TestNormalize(t *testing.T) {
@@ -175,6 +177,7 @@ func TestNftLoads(t *testing.T) {
 		for _, want := range []string{
 			"52:54:00:00:00:03 . 2001:db8:a::/64",
 			"chain " + ownerChain,
+			`iifname != "lo" ip6 daddr { 2001:db8:1::1, 2001:db8:2::1 } meta l4proto { tcp, udp } th dport 53 jump guard`,
 		} {
 			if !strings.Contains(table, want) {
 				t.Errorf("%q missing from the loaded table:\n%s", want, table)
@@ -303,5 +306,36 @@ func TestPolicyAllows(t *testing.T) {
 	}
 	if !(Policy{}).Allows(netip.MustParseAddr("2001:db8::1"), nil) {
 		t.Error("disabled policy refused a client")
+	}
+}
+
+// Matcher must decide like Allows.
+func TestMatcherAgreesWithAllows(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	addr := func() netip.Addr {
+		return netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, byte(r.Intn(4)), 0, 0, 0, 0, 0, 0, 0, 0, 0, byte(r.Intn(8))})
+	}
+	hw := func() net.HardwareAddr { return net.HardwareAddr{0x52, 0x54, 0, 0, 0, byte(r.Intn(6))} }
+	for round := range 200 {
+		p := Policy{Enabled: round%10 != 0}
+		for range r.Intn(6) {
+			p.IPv6 = append(p.IPv6, netip.PrefixFrom(addr(), []int{40, 48, 64, 120, 128}[r.Intn(5)]).Masked())
+		}
+		for range r.Intn(3) {
+			p.MACs = append(p.MACs, hw())
+		}
+		for range r.Intn(4) {
+			p.Binds = append(p.Binds, Bind{MAC: hw(), Prefix: netip.PrefixFrom(addr(), []int{64, 128}[r.Intn(2)]).Masked()})
+		}
+		m := p.Matcher()
+		for range 50 {
+			ip, mac := addr(), hw()
+			if r.Intn(4) == 0 {
+				mac = nil
+			}
+			if got, want := m(ip, mac), p.Allows(ip, mac); got != want {
+				t.Fatalf("policy %+v, client %s %s: Matcher %v, Allows %v", p, ip, mac, got, want)
+			}
+		}
 	}
 }

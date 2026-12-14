@@ -53,6 +53,12 @@ func DeleteBySource(addrs []netip.Addr) (int, error) {
 	if len(want) == 0 {
 		return 0, nil
 	}
+	return DeleteMatching(func(src netip.Addr) bool { return want[src] })
+}
+
+// DeleteMatching deletes the IPv4 connections whose original source address
+// match accepts. It returns the number of connections deleted.
+func DeleteMatching(match func(src netip.Addr) bool) (int, error) {
 	c, err := dial()
 	if err != nil {
 		return 0, err
@@ -60,7 +66,7 @@ func DeleteBySource(addrs []netip.Addr) (int, error) {
 	defer c.close()
 	var victims []entry
 	if err := c.dump(func(e entry) {
-		if want[e.src] {
+		if match(e.src) {
 			victims = append(victims, e)
 		}
 	}); err != nil {

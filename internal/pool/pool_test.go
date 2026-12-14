@@ -374,3 +374,43 @@ func TestRevoke(t *testing.T) {
 		t.Fatalf("Revoke(all allowed) = %d", n)
 	}
 }
+
+// Revoke must not hold the pool's lock while it asks the policy: with a
+// large whitelist that would stop the traffic.
+func TestRevokeDoesNotBlockTraffic(t *testing.T) {
+	p, _ := newPool(t, "192.168.255.0/24", time.Hour)
+	a, _ := p.Map6(v6(1), true)
+	p.Map6(v6(2), true)
+	inside := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan int)
+	go func() {
+		var once bool
+		done <- p.Revoke(func(ip netip.Addr) bool {
+			if !once {
+				once = true
+				close(inside)
+				<-release
+			}
+			return ip != v6(2)
+		})
+	}()
+	<-inside
+	got := make(chan bool)
+	go func() {
+		_, ok := p.Map4(a)
+		got <- ok
+	}()
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatal("Map4 waited for the policy check of Revoke")
+	}
+	close(release)
+	if n := <-done; n != 1 {
+		t.Fatalf("Revoke = %d, want 1", n)
+	}
+	if !p.Owned(a) || p.Owned(netip.MustParseAddr("192.168.255.200")) {
+		t.Fatal("Owned is wrong")
+	}
+}

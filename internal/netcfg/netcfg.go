@@ -63,6 +63,52 @@ func ReplaceRoute(dev string, p netip.Prefix) error {
 	return err
 }
 
+// RouteConflicts lists the routes of the main and local tables that lie
+// inside prefix p (or equal it) on another device than dev: gate64's route
+// for p would replace them, or they would take part of p away from dev.
+// Broader routes, such as a default route, are no conflict.
+func RouteConflicts(p netip.Prefix, dev string) ([]string, error) {
+	out, err := run("ip", "-j", family(p), "route", "show", "table", "all")
+	if err != nil {
+		return nil, err
+	}
+	var routes []struct {
+		Dst   string `json:"dst"`
+		Dev   string `json:"dev"`
+		Type  string `json:"type"`
+		Table string `json:"table"`
+	}
+	if err := json.Unmarshal(out, &routes); err != nil {
+		return nil, fmt.Errorf("ip route: %w", err)
+	}
+	p = p.Masked()
+	var conflicts []string
+	for _, r := range routes {
+		if r.Dst == "default" || r.Dev == dev || (r.Table != "" && r.Table != "main" && r.Table != "local") {
+			continue
+		}
+		rp, err := netip.ParsePrefix(r.Dst)
+		if err != nil {
+			a, aerr := netip.ParseAddr(r.Dst)
+			if aerr != nil {
+				continue
+			}
+			rp = netip.PrefixFrom(a, a.BitLen())
+		}
+		if rp.Bits() >= p.Bits() && p.Contains(rp.Addr()) {
+			desc := r.Dst
+			if r.Type != "" && r.Type != "unicast" {
+				desc = r.Type + " " + desc
+			}
+			if r.Dev != "" {
+				desc += " dev " + r.Dev
+			}
+			conflicts = append(conflicts, desc)
+		}
+	}
+	return conflicts, nil
+}
+
 // DeleteRoute removes the route of prefix p via dev.
 func DeleteRoute(dev string, p netip.Prefix) error {
 	if !ValidIfName(dev) {

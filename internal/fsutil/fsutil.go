@@ -10,7 +10,9 @@ import (
 )
 
 // WriteFileAtomic writes data to path through a temporary file in the same
-// directory, so that readers see either the old or the new content.
+// directory, so that readers see either the old or the new content, and
+// syncs the directory: without that, a power loss can undo the rename of a
+// change already reported as saved.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-"+filepath.Base(path)+"-*")
 	if err != nil {
@@ -32,5 +34,13 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }

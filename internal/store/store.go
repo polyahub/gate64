@@ -132,8 +132,9 @@ type Store struct {
 	apply func(firewall.Policy) error
 	now   func() time.Time
 
-	mu sync.Mutex
-	st state
+	mu      sync.Mutex
+	st      state
+	version uint64 // counts committed changes
 }
 
 // Open loads the state file (a missing file yields an enabled, empty
@@ -179,6 +180,15 @@ func (s *Store) Policy() firewall.Policy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return policyOf(&s.st)
+}
+
+// PolicyVersion returns the policy and a number that changes with every
+// committed change, so that a caller can tell whether the policy changed
+// meanwhile.
+func (s *Store) PolicyVersion() (firewall.Policy, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return policyOf(&s.st), s.version
 }
 
 func policyOf(st *state) firewall.Policy {
@@ -305,6 +315,7 @@ func (s *Store) commit(next state) error {
 		return fmt.Errorf("保存配置失败：%w", err)
 	}
 	s.st = next
+	s.version++
 	return nil
 }
 
