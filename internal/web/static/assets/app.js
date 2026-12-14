@@ -414,7 +414,10 @@
           h('div', { class: 'value', text: `${fmtNum(st.pool.used)} / ${fmtNum(st.pool.capacity)}` }),
           h('div', { class: 'sub', text: `地址池 ${st.pool.prefix}` }), h('div', { class: 'bar' }, bar)),
         stat('白名单', aclValue, `共 ${st.acl.entries} 条，已启用 ${st.acl.enabled_entries} 条`, aclKind),
-        stat('白名单拦截', `${fmtNum(st.acl.dropped_packets)} 个包`, h('a', { href: '#/clients', text: '查看被拒绝的客户端' }))),
+        stat('白名单拦截', `${fmtNum(st.acl.dropped_packets)} 个包`,
+          st.acl.rate_limited_packets
+            ? `另有 ${fmtNum(st.acl.rate_limited_packets)} 个包因 MAC 新增源地址过快被丢弃`
+            : h('a', { href: '#/clients', text: '查看被拒绝的客户端' }))),
       h('div', { class: 'cols' },
         h('div', { class: 'card' }, h('h2', { text: '流量' }),
           table(['方向', { text: '收到', class: 'num' }, { text: '转换发出', class: 'num' }, { text: '发出字节', class: 'num' }], [

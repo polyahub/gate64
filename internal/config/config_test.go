@@ -84,6 +84,9 @@ func TestInvalid(t *testing.T) {
 		"dns64_listen = [::1]:53 [::2]:5353",
 		"admin_tls_cert = /x.pem",
 		"mss_clamp = maybe",
+		"nft_table = filter",
+		"nft_table = 64gw",
+		"new_sources_per_mac = -1",
 		"pool4 = 10.0.0.0/16\npool4 = 10.1.0.0/16",
 		"no equals sign",
 		"allow_private_ipv4 = yes", // with the Well-Known Prefix

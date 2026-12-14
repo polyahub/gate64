@@ -158,6 +158,7 @@ for n in rtr srv; do nsx "$n" sysctl -qw net.ipv6.conf.all.disable_ipv6=1; done
 nsx vm1 ip -6 addr add 2001:db8:1::10/64 dev eth0 nodad
 # ::11 is deprecated so that it is only used when a test binds to it.
 nsx vm1 ip -6 addr add 2001:db8:1::11/64 dev eth0 nodad preferred_lft 0
+nsx vm1 ip -6 addr add 2001:db8:1::12/64 dev eth0 nodad preferred_lft 0
 nsx vm1 ip -6 route add default via 2001:db8:1::1
 nsx vm2 ip -6 addr add 2001:db8:2::20/64 dev eth0 nodad
 nsx vm2 ip -6 route add default via 2001:db8:2::1
@@ -172,12 +173,21 @@ nsx rtr ip addr add 198.51.100.1/24 dev eth1
 nsx rtr ip link set eth1 mtu 1300
 nsx rtr ip route add 10.0.0.2/32 via 198.51.100.2
 nsx rtr ip route add 198.18.0.0/16 via 192.0.2.1 # only for the inbound test
+# Packets from pool addresses go through the gateway: rtr plays an IPv4 host
+# that spoofs a client's pool address.
+nsx rtr ip rule add from 198.18.0.0/16 lookup 64
+nsx rtr ip route add default via 192.0.2.1 table 64
 nsx rtr sysctl -qw net.ipv4.ip_forward=1
 
 nsx srv ip link set eth0 mtu 1300
 nsx srv ip addr add 198.51.100.2/24 dev eth0
 nsx srv ip addr add 10.0.0.2/32 dev lo
 nsx srv ip route add default via 198.51.100.1
+# srv ignores connection attempts to its port 9, so that a spoofed SYN
+# leaves a half-open connection on the gateway (see "destination policy").
+nsx srv nft add table inet e2e
+nsx srv nft add chain inet e2e input '{ type filter hook input priority filter; policy accept; }'
+nsx srv nft add rule inet e2e input tcp dport 9 tcp flags syn / syn,ack drop
 
 # wait_ready LOGFILE
 wait_ready() {
@@ -207,6 +217,7 @@ check "gateway's own IPv4 service answers on the WAN side" \
 
 cat >"$WORK/gate64.conf" <<EOF
 tun_name = nat64
+pool4 = 198.18.0.0/22
 admin_listen = 127.0.0.1:8064
 state_dir = $STATE
 dns64_listen = [2001:db8:1::1]:53, [2001:db8:2::1]:53
@@ -238,7 +249,7 @@ check_clean() {
 	if nsx gw nft list table inet gate64 >/dev/null 2>&1; then fail "the nftables table is still there"; fi
 	if nsx gw ip link show nat64 >/dev/null 2>&1; then fail "the TUN device is still there"; fi
 	[ -z "$(nsx gw ip -6 route show 64:ff9b::/96)" ] || fail "the NAT64 prefix route is still there"
-	[ -z "$(nsx gw ip -4 route show 198.18.0.0/16)" ] || fail "the IPv4 pool route is still there"
+	[ -z "$(nsx gw ip -4 route show 198.18.0.0/22)" ] || fail "the IPv4 pool route is still there"
 	ok "clean exit: no nftables table, TUN device or routes left behind"
 }
 
@@ -299,12 +310,43 @@ ok "vm1 is mapped to $v4"
 check "IPv4 side cannot open connections to vm1 through $v4" \
 	bash -c "! ip netns exec g64-rtr timeout 3 bash -c 'exec 3<>/dev/tcp/$v4/8080'"
 check "IPv4 side cannot ping vm1 through $v4" bash -c "! ip netns exec g64-rtr ping -c 1 -W 1 $v4"
+# rtr sends with vm1's pool address as its source. The gateway must not
+# forward and masquerade that: the reply would reach vm1, and a TCP SYN from
+# the IPv4 side would then open a connection to vm1.
+spawn vm1 silent.log python3 "$HELPER" udp-silent 7000 4
+silent=${PIDS[-1]}
+py rtr spoof-udp "$v4" 7000 198.51.100.2 5002
+if wait "$silent"; then
+	ok "a datagram from the IPv4 side with vm1's pool address as source gets no reply to vm1"
+else
+	sed 's/^/         /' "$WORK/silent.log"
+	fail "a datagram from the IPv4 side with vm1's pool address as source got a reply to vm1"
+fi
+ip netns exec g64-rtr python3 "$HELPER" spoof-syn "$v4" 8080 198.51.100.2 9 4 &
+syn=$!
+sleep 1
+check "an IPv4 host cannot connect to vm1 after a SYN spoofed with vm1's pool address" \
+	py srv connect4-fails 9 192.0.2.1 8080
+wait "$syn" || true
 
 # ---------------------------------------------------------------------
 log "MAC rule: vm2's MAC"
 set_rules '{"mac": "52:54:00:00:00:20", "note": "vm2"}'
 check "vm2 passes" py vm2 udp-echo "$DST" 64
 check "vm1 is refused" py vm1 udp-blocked "$DST"
+
+# ---------------------------------------------------------------------
+log "a MAC-whitelisted client cannot exhaust the address pool"
+gwmac=$(nsx gw cat /sys/class/net/lan2/address)
+check "vm2 sends from 1500 source addresses in 1500 different /64s" py vm2 spray eth0 "$gwmac" 1500 "$DST" 5002
+sleep 1
+st=$(api GET /api/status)
+echo "         pool: $(echo "$st" | json '"%d of %d addresses in use" % (d["pool"]["used"], d["pool"]["capacity"])')"
+limited=$(echo "$st" | json 'd["acl"]["rate_limited_packets"]')
+[ "$limited" -gt 1000 ] || fail "only $limited packets were counted as new sources over the per-MAC limit"
+ok "the status counts $limited packets over the per-MAC limit of new source addresses"
+set_rules '{"mac": "52:54:00:00:00:20", "note": "vm2"}' '{"ipv6": "2001:db8:1::12", "note": "vm1, new address"}'
+check "a new client still gets a pool address" env SRC=2001:db8:1::12 ip netns exec g64-vm1 python3 "$HELPER" udp-echo "$DST" 64
 
 # ---------------------------------------------------------------------
 log "binding: vm1's MAC together with 2001:db8:1::10"
@@ -366,5 +408,18 @@ check "vm2 is refused" py vm2 udp-blocked "$DST"
 log "stop"
 stop_gw
 check_clean
+
+# ---------------------------------------------------------------------
+log "a table of the same name that gate64 did not create is left alone"
+nsx gw nft add table inet gate64
+nsx gw nft add chain inet gate64 mine
+if ip netns exec g64-gw timeout 20 "$BIN" run -config "$WORK/gate64.conf" >>"$WORK/gate64.log" 2>&1; then
+	fail "gate64 started over somebody else's table"
+fi
+nsx gw nft list chain inet gate64 mine >/dev/null 2>&1 || fail "gate64 changed somebody else's table"
+grep -q "not created by gate64" "$WORK/gate64.log" || fail "the log does not say why gate64 stopped"
+if nsx gw ip link show nat64 >/dev/null 2>&1; then fail "the TUN device was created"; fi
+ok "gate64 refuses to start, explains why and leaves the table alone"
+nsx gw nft delete table inet gate64
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$PASS"

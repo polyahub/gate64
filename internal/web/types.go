@@ -70,6 +70,9 @@ type ACLInfo struct {
 	Entries        int    `json:"entries"`
 	EnabledEntries int    `json:"enabled_entries"`
 	DroppedPackets uint64 `json:"dropped_packets"`
+	// RateLimited counts packets from whitelisted MACs that brought new
+	// source addresses faster than new_sources_per_mac allows.
+	RateLimited uint64 `json:"rate_limited_packets"`
 }
 
 // FWInfo reports the state of the nftables table.

@@ -25,6 +25,21 @@ IPv6-only client (set SRC=address to choose the source address):
 Admin API (run on the gateway):
     api URL STATE_DIR METHOD PATH [JSON]
     api-unauth URL METHOD PATH  print the status code of an anonymous call
+Attacks:
+    spoof-udp SRC SPORT DST DPORT
+                                IPv4 datagram from an address that is not
+                                local (IP_TRANSPARENT)
+    spoof-syn SRC SPORT DST DPORT SECONDS
+                                IPv4 TCP SYN(s) from an address that is not
+                                local, for SECONDS
+    udp-silent PORT SECONDS     expect no datagram on [::]:PORT
+    connect4-fails SPORT HOST PORT
+                                expect an IPv4 TCP connection from local
+                                port SPORT to fail
+    spray IFACE GWMAC COUNT DST DPORT
+                                COUNT UDP datagrams to DST, each from its own
+                                source address in its own /64, sent as raw
+                                Ethernet frames to GWMAC
 """
 import hashlib
 import ipaddress
@@ -432,7 +447,97 @@ def api_unauth(url, method, path):
     print(code)
 
 
+# ----------------------------------------------------------------------
+# attacks
+# ----------------------------------------------------------------------
+
+# Binding to an address that is not local; unlike IP_FREEBIND, this also
+# lets packets from it be routed.
+IP_TRANSPARENT = 19
+
+
+def spoof_udp(src, sport, dst, dport):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
+    s.bind((src, sport))
+    s.sendto(b"spoofed", (dst, dport))
+
+
+def spoof_syn(src, sport, dst, dport, seconds):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
+    s.bind((src, sport))
+    s.setblocking(False)
+    try:
+        s.connect((dst, dport))
+    except BlockingIOError:
+        pass
+    time.sleep(seconds)  # the kernel retransmits the SYN meanwhile
+    s.close()
+
+
+def udp_silent(port, seconds):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.bind(("::", port))
+    s.settimeout(seconds)
+    print("ready", flush=True)
+    try:
+        data, peer = s.recvfrom(2048)
+    except socket.timeout:
+        return
+    fail(f"received {data!r} from {peer[0]} port {peer[1]}")
+
+
+def connect4_fails(sport, host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", sport))
+    s.settimeout(3)
+    try:
+        s.connect((host, port))
+    except OSError as e:
+        print(f"refused as expected: {e}")
+        return
+    fail(f"connected to {host} port {port} from local port {sport}")
+
+
+def csum(data):
+    if len(data) % 2:
+        data += b"\0"
+    s = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+def spray(iface, gwmac, count, dst, dport):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+    s.bind((iface, 0))
+    mac = bytes.fromhex(open(f"/sys/class/net/{iface}/address").read().strip().replace(":", ""))
+    eth = bytes.fromhex(gwmac.replace(":", "")) + mac + b"\x86\xdd"
+    dst6 = ipaddress.IPv6Address(dst).packed
+    payload = b"spray"
+    ulen = 8 + len(payload)
+    for i in range(count):
+        # 2001:db8:<0x1000 + i>::1 - a different /64 for every packet
+        src6 = ipaddress.IPv6Address(f"2001:db8:{0x1000 + i:x}::1").packed
+        udp = struct.pack("!HHHH", 40000, dport, ulen, 0) + payload
+        pseudo = src6 + dst6 + struct.pack("!I3xB", ulen, 17)
+        c = csum(pseudo + udp) or 0xFFFF
+        udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+        ip6 = struct.pack("!IHBB", 6 << 28, ulen, 17, 64) + src6 + dst6
+        s.send(eth + ip6 + udp)
+        if i % 64 == 63:
+            time.sleep(0.01)  # stay below the veth and TUN queue lengths
+    print(f"sent {count} datagrams from {count} different /64s")
+
+
 COMMANDS = {
+    "spoof-udp": (spoof_udp, [str, int, str, int]),
+    "spoof-syn": (spoof_syn, [str, int, str, int, float]),
+    "udp-silent": (udp_silent, [int, float]),
+    "connect4-fails": (connect4_fails, [int, str, int]),
+    "spray": (spray, [str, str, int, str, int]),
     "serve": (serve, []),
     "dns-server": (dns_server, []),
     "listen": (listen, [str, int]),

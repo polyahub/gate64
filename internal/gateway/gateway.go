@@ -98,6 +98,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 		WAN:      cfg.WANInterface,
 		MSSClamp: cfg.MSSClamp,
 		DNSPort:  cfg.DNS64Port(),
+
+		NewSourcesPerMAC: cfg.NewSourcesPerMAC,
 	})
 	if err != nil {
 		return nil, err
@@ -211,6 +213,19 @@ func (g *Gateway) Run(ctx context.Context) error {
 		g.log.Info("restored address mappings", "count", n)
 	}
 
+	// The whitelist must be in force before the TUN device gets a packet.
+	// The rules match the device by name, so the table can come first.
+	if err := g.Reload(); err != nil {
+		return fmt.Errorf("firewall: %w", err)
+	}
+	defer func() {
+		g.fwMu.Lock()
+		defer g.fwMu.Unlock()
+		if err := g.fw.Teardown(); err != nil {
+			g.log.Error("could not remove the nftables table", "err", err)
+		}
+	}()
+
 	dev, err := tun.Open(g.cfg.TunName)
 	if err != nil {
 		return err
@@ -238,17 +253,6 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 	}
 
-	// The whitelist must be in force before anything is translated.
-	if err := g.Reload(); err != nil {
-		return fmt.Errorf("firewall: %w", err)
-	}
-	defer func() {
-		g.fwMu.Lock()
-		defer g.fwMu.Unlock()
-		if err := g.fw.Teardown(); err != nil {
-			g.log.Error("could not remove the nftables table", "err", err)
-		}
-	}()
 	g.store.SetApply(g.applyPolicy)
 	defer g.store.SetApply(nil)
 
@@ -493,6 +497,9 @@ func (g *Gateway) Status() web.Status {
 	}
 	g.fwMu.Lock()
 	n, err := g.fw.DroppedPackets()
+	if err == nil {
+		s.ACL.RateLimited, err = g.fw.RateLimitedPackets()
+	}
 	g.fwMu.Unlock()
 	s.ACL.DroppedPackets = n
 	s.Firewall.OK = err == nil

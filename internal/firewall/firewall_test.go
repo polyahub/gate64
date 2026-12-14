@@ -4,6 +4,7 @@
 package firewall
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -160,15 +161,115 @@ func TestNftLoads(t *testing.T) {
 			{mac("52:54:00:00:00:03"), pfx("2001:db8:a::1/128")},
 		},
 	}
-	script := RenderSetup(testSettings, p) + RenderPolicy(testSettings, p)
-	cmd := exec.Command("unshare", "--net", "sh", "-c", "nft -f - && nft list table inet gate64")
-	cmd.Stdin = strings.NewReader(script)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("nft rejected the ruleset: %v\n%s\n--- script:\n%s", err, out, script)
+	for _, perMAC := range []int{0, 64} {
+		s := testSettings
+		s.NewSourcesPerMAC = perMAC
+		script := RenderSetup(s, p) + RenderPolicy(s, p)
+		cmd := exec.Command("unshare", "--net", "sh", "-c", "nft -f - && nft list table inet gate64")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("nft rejected the ruleset: %v\n%s\n--- script:\n%s", err, out, script)
+		}
+		table := string(out)
+		for _, want := range []string{
+			"52:54:00:00:00:03 . 2001:db8:a::/64",
+			"chain " + ownerChain,
+		} {
+			if !strings.Contains(table, want) {
+				t.Errorf("%q missing from the loaded table:\n%s", want, table)
+			}
+		}
+		antiSpoof := false
+		for _, line := range strings.Split(table, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, `iifname != "nat64" ip saddr 198.18.0.0/16 `) && strings.HasSuffix(line, " drop") {
+				antiSpoof = true
+			}
+		}
+		if !antiSpoof {
+			t.Errorf("no rule drops pool sources from other interfaces:\n%s", table)
+		}
+		if limited := strings.Contains(table, "limit rate 64/hour burst 64 packets"); limited != (perMAC > 0) {
+			t.Errorf("new sources per MAC %d, but limit in table: %v\n%s", perMAC, limited, table)
+		}
 	}
-	if !strings.Contains(string(out), "52:54:00:00:00:03 . 2001:db8:a::/64") {
-		t.Errorf("binding missing from loaded table:\n%s", out)
+}
+
+// TestOwnership runs Setup and Teardown against the real nft in a
+// throwaway network namespace: a table of the same name that gate64 did
+// not create is left alone, one of an older gate64 version is taken over.
+func TestOwnership(t *testing.T) {
+	if os.Getenv("GATE64_TEST_NETNS") == "" {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root")
+		}
+		for _, c := range []string{"nft", "unshare"} {
+			if _, err := exec.LookPath(c); err != nil {
+				t.Skip(c + " not installed")
+			}
+		}
+		cmd := exec.Command("unshare", "--net", os.Args[0], "-test.run=^TestOwnership$", "-test.v")
+		cmd.Env = append(os.Environ(), "GATE64_TEST_NETNS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	nft := func(script string) {
+		t.Helper()
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("nft: %v\n%s", err, out)
+		}
+	}
+	f, err := New(testSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Policy{Enabled: true}
+
+	nft("table inet gate64 {\n\tchain mine {\n\t\ttype filter hook input priority 0; policy drop;\n\t}\n}\n")
+	if err := f.Setup(p); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("Setup over somebody else's table: %v, want ErrNotOwned", err)
+	}
+	if err := f.Teardown(); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("nft", "list", "chain", "inet", "gate64", "mine").CombinedOutput(); err != nil {
+		t.Fatalf("Teardown deleted somebody else's table: %v\n%s", err, out)
+	}
+	nft("delete table inet gate64")
+
+	// A table left by an older gate64 (no marker chain) is taken over.
+	nft("table inet gate64 {\n\tchain acl {\n\t}\n\tchain guard {\n\t}\n}\n")
+	if err := f.Setup(p); err != nil {
+		t.Fatalf("Setup over an older gate64 table: %v", err)
+	}
+	if !f.Exists() {
+		t.Fatal("no table after Setup")
+	}
+	if err := f.Setup(p); err != nil {
+		t.Fatalf("Setup over its own table: %v", err)
+	}
+	if err := f.Teardown(); err != nil {
+		t.Fatal(err)
+	}
+	if f.Exists() {
+		t.Fatal("Teardown left the table")
+	}
+}
+
+func TestValidTableName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"gate64": true, "gate64_lab": true, "g-64": true,
+		"": false, "64gw": false, "a b": false, "a;b": false, "filter": false, "NAT": false,
+		"firewalld": false, strings.Repeat("a", 33): false,
+	} {
+		if got := ValidTableName(name); got != want {
+			t.Errorf("ValidTableName(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
 

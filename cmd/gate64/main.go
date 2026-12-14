@@ -176,6 +176,8 @@ func cmdCheck(args []string) error {
 	fmt.Printf("  ipv6_addr          = %s\n", cfg.Addr6)
 	fmt.Printf("  allow_private_ipv4 = %v\n", cfg.AllowPrivateIPv4)
 	fmt.Printf("  wan_interface      = %q\n", cfg.WANInterface)
+	fmt.Printf("  nft_table          = %s\n", cfg.NftTable)
+	fmt.Printf("  new_sources_per_mac = %d\n", cfg.NewSourcesPerMAC)
 	fmt.Printf("  admin_listen       = %s\n", cfg.AdminListen)
 	fmt.Printf("  state_dir          = %s\n", cfg.StateDir)
 	if len(cfg.DNS64Listen) > 0 {

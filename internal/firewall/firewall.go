@@ -11,12 +11,17 @@
 //     the TUN device only sees layer 3. There is no "established" shortcut,
 //     so removing a client from the whitelist cuts its live connections;
 //   - NAT44 masquerading of the IPv4 pool;
+//   - a limit on how fast a MAC address may bring new source addresses
+//     (MAC and binding rules admit any address the client picks, and each
+//     one takes a pool address);
 //   - guards that stop the IPv4 side from opening connections to IPv6
-//     clients through pool addresses, and stop clients from reaching the
-//     gateway's own services through NAT64;
+//     clients through pool addresses, from sending with a pool address as
+//     source, and stop clients from reaching the gateway's own services
+//     through NAT64;
 //   - TCP MSS clamping on the TUN device.
 //
-// Other tables are never touched: the whole ruleset is never flushed.
+// Other tables are never touched: the whole ruleset is never flushed, and a
+// table of the configured name that gate64 did not create is left alone.
 package firewall
 
 import (
@@ -44,7 +49,38 @@ type Settings struct {
 	WAN      string       // optional: only masquerade out of this interface
 	MSSClamp bool         // clamp TCP MSS to the route MTU on the TUN device
 	DNSPort  int          // if > 0, apply the whitelist to DNS64 queries on this port
+	// NewSourcesPerMAC is how many new source addresses a client admitted
+	// by a MAC or binding rule may use per hour, in a burst; 0: no limit.
+	NewSourcesPerMAC int
 }
+
+// ownerChain marks a table as gate64's: Setup and Teardown leave tables
+// without it alone. Tables of gate64 versions before the marker are
+// recognized by their acl and guard chains.
+const ownerChain = "gate64_owner"
+
+// ValidTableName reports whether name can be used for gate64's table: an nft
+// identifier, and not one of the names that distributions and firewall
+// managers use for their own tables.
+func ValidTableName(name string) bool {
+	if name == "" || len(name) > 32 || !(name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z') {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	switch strings.ToLower(name) {
+	case "filter", "nat", "mangle", "raw", "security", "firewalld", "firewalld_policy_drop":
+		return false
+	}
+	return true
+}
+
+// ErrNotOwned is returned when a table of the configured name exists but
+// was not created by gate64.
+var ErrNotOwned = errors.New("firewall: the table exists and was not created by gate64")
 
 // Bind is a whitelist rule that requires both a MAC and an IPv6 address.
 type Bind struct {
@@ -107,8 +143,11 @@ func New(s Settings) (*Firewall, error) {
 	if s.Table == "" {
 		s.Table = "gate64"
 	}
-	if !netcfg.ValidIfName(s.Table) {
+	if !ValidTableName(s.Table) {
 		return nil, fmt.Errorf("firewall: invalid table name %q", s.Table)
+	}
+	if s.NewSourcesPerMAC < 0 || s.NewSourcesPerMAC > 1<<20 {
+		return nil, fmt.Errorf("firewall: invalid limit of new sources per MAC %d", s.NewSourcesPerMAC)
 	}
 	if !netcfg.ValidIfName(s.TunName) {
 		return nil, fmt.Errorf("firewall: invalid TUN name %q", s.TunName)
@@ -146,10 +185,26 @@ func (f *Firewall) exec(stdin string, args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// Setup (re)creates the table with policy p in one transaction.
+// Setup (re)creates the table with policy p in one transaction. It refuses
+// to replace a table of the same name that gate64 did not create.
 func (f *Firewall) Setup(p Policy) error {
+	if exists, owned := f.owned(); exists && !owned {
+		return fmt.Errorf("%w: nftables table inet %s (choose another nft_table)", ErrNotOwned, f.s.Table)
+	}
 	_, err := f.exec(RenderSetup(f.s, p), "-f", "-")
 	return err
+}
+
+// owned reports whether the table exists and whether gate64 created it.
+func (f *Firewall) owned() (exists, owned bool) {
+	if !f.Exists() {
+		return false, false
+	}
+	has := func(chain string) bool {
+		_, err := f.exec("", "list", "chain", "inet", f.s.Table, chain)
+		return err == nil
+	}
+	return true, has(ownerChain) || has("acl") && has("guard")
 }
 
 // Apply replaces the whitelist in one transaction, leaving the rest of the
@@ -159,15 +214,25 @@ func (f *Firewall) Apply(p Policy) error {
 	return err
 }
 
-// Exists reports whether the table is present.
+// Exists reports whether the table is present. It lists table names only:
+// listing the table would print every element of its sets.
 func (f *Firewall) Exists() bool {
-	_, err := f.exec("", "list", "table", "inet", f.s.Table)
-	return err == nil
+	out, err := f.exec("", "list", "tables", "inet")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == "table inet "+f.s.Table {
+			return true
+		}
+	}
+	return false
 }
 
-// Teardown deletes the table.
+// Teardown deletes the table, if gate64 created it.
 func (f *Firewall) Teardown() error {
-	if !f.Exists() {
+	exists, owned := f.owned()
+	if !exists || !owned {
 		return nil
 	}
 	_, err := f.exec("", "delete", "table", "inet", f.s.Table)
@@ -208,8 +273,15 @@ func (f *Firewall) Denied() ([]Denied, error) {
 }
 
 // DroppedPackets returns the number of packets dropped by the whitelist.
-func (f *Firewall) DroppedPackets() (uint64, error) {
-	out, err := f.exec("", "-j", "list", "chain", "inet", f.s.Table, "acl")
+func (f *Firewall) DroppedPackets() (uint64, error) { return f.chainCounter("acl") }
+
+// RateLimitedPackets returns the number of packets dropped because their
+// MAC brought new source addresses too fast.
+func (f *Firewall) RateLimitedPackets() (uint64, error) { return f.chainCounter("newsrc") }
+
+// chainCounter returns the packet count of the first counter in chain.
+func (f *Firewall) chainCounter(chain string) (uint64, error) {
+	out, err := f.exec("", "-j", "list", "chain", "inet", f.s.Table, chain)
 	if err != nil {
 		return 0, err
 	}
@@ -325,13 +397,30 @@ func RenderSetup(s Settings, p Policy) string {
 	w("\tset allowbind {\n\t\ttype ether_addr . ipv6_addr\n\t\tflags interval\n\t}")
 	w("\tset denied {\n\t\ttype ether_addr . ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}")
 	w("\tset denied6 {\n\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}")
+	// Source addresses that MAC-admitted clients used during the last hour,
+	// and per MAC the rate at which they bring new ones.
+	w("\tset macsrc {\n\t\ttype ether_addr . ipv6_addr\n\t\tsize 65535\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}")
+	w("\tset macnew {\n\t\ttype ether_addr\n\t\tsize 65535\n\t\tflags dynamic,timeout\n\t\ttimeout 1h\n\t}")
+	w("\tchain %s {\n\t}", ownerChain)
 	// Whitelist: any matching rule admits the packet.
+	admitMAC := "accept"
+	if s.NewSourcesPerMAC > 0 {
+		admitMAC = "jump newsrc"
+	}
 	w("\tchain acl {")
 	w("\t\tip6 saddr @allow6 accept")
-	w("\t\tether saddr @allowmac accept")
-	w("\t\tether saddr . ip6 saddr @allowbind accept")
+	w("\t\tether saddr @allowmac %s", admitMAC)
+	w("\t\tether saddr . ip6 saddr @allowbind %s", admitMAC)
 	w("\t\tupdate @denied { ether saddr . ip6 saddr }")
 	w("\t\tupdate @denied6 { ip6 saddr }")
+	w("\t\tcounter drop")
+	w("\t}")
+	w("\tchain newsrc {")
+	w("\t\tether saddr . ip6 saddr @macsrc update @macsrc { ether saddr . ip6 saddr } accept")
+	if s.NewSourcesPerMAC > 0 {
+		w("\t\tupdate @macnew { ether saddr limit rate %d/hour burst %d packets } add @macsrc { ether saddr . ip6 saddr } accept",
+			s.NewSourcesPerMAC, s.NewSourcesPerMAC)
+	}
 	w("\t\tcounter drop")
 	w("\t}")
 	// guard jumps to acl while the whitelist is enabled (see RenderPolicy).
@@ -339,6 +428,10 @@ func RenderSetup(s Settings, p Policy) string {
 	w("\t}")
 	w("\tchain prerouting {")
 	w("\t\ttype filter hook prerouting priority filter; policy accept;")
+	// Pool addresses only exist behind the TUN device. Accepting them as a
+	// source elsewhere would let any host that can send to the gateway have
+	// its packets masqueraded, and get the replies delivered to a client.
+	w("\t\tiifname != %s ip saddr %s counter drop", tun, s.Pool4.Masked())
 	w("\t\tip6 daddr %s jump guard", s.Prefix.Masked())
 	w("\t}")
 	w("\tchain input {")

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/polyahub/gate64/internal/firewall"
 	"github.com/polyahub/gate64/internal/nat64"
 	"github.com/polyahub/gate64/internal/netcfg"
 )
@@ -43,6 +44,9 @@ type Config struct {
 	WANInterface string
 	MSSClamp     bool
 	NftTable     string
+	// NewSourcesPerMAC: new source addresses per hour (and burst) for a
+	// client admitted by a MAC or binding rule; 0 disables the limit.
+	NewSourcesPerMAC int
 
 	// Admin backend
 	AdminListen  string
@@ -68,6 +72,7 @@ func Default() *Config {
 		ICMPRate:          100,
 		MSSClamp:          true,
 		NftTable:          "gate64",
+		NewSourcesPerMAC:  64,
 		AdminListen:       "127.0.0.1:8064",
 		StateDir:          "/var/lib/gate64",
 	}
@@ -179,6 +184,8 @@ func (c *Config) set(k, v string) error {
 		c.WANInterface = v
 	case "mss_clamp":
 		c.MSSClamp, err = parseBool(v)
+	case "new_sources_per_mac":
+		c.NewSourcesPerMAC, err = strconv.Atoi(v)
 	case "nft_table":
 		c.NftTable = v
 	case "admin_listen":
@@ -274,8 +281,11 @@ func (c *Config) finish() error {
 	if c.WANInterface != "" && !netcfg.ValidIfName(c.WANInterface) {
 		return fmt.Errorf("wan_interface: invalid interface name %q", c.WANInterface)
 	}
-	if !netcfg.ValidIfName(c.NftTable) {
-		return fmt.Errorf("nft_table: invalid name %q", c.NftTable)
+	if !firewall.ValidTableName(c.NftTable) {
+		return fmt.Errorf("nft_table: %q cannot be used: letters, digits, _ and -, starting with a letter, at most 32 characters, and not a name other software uses (filter, nat, ...)", c.NftTable)
+	}
+	if c.NewSourcesPerMAC < 0 || c.NewSourcesPerMAC > 1<<20 {
+		return fmt.Errorf("new_sources_per_mac: %d is out of range (0 disables the limit)", c.NewSourcesPerMAC)
 	}
 	if c.AdminListen != "" {
 		if _, _, err := net.SplitHostPort(c.AdminListen); err != nil {
