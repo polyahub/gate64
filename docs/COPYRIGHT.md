@@ -6,7 +6,7 @@
 |---|---|
 | 许可证 | Apache License 2.0（创建仓库时选择；`LICENSE` 保持原文，未作修改） |
 | 版权声明 | `Copyright 2026 polyahub`（以 `NOTICE` 第二行为准） |
-| 声明位置 | `NOTICE`、每个源文件头部、`gate64 version` 输出、管理后台页脚、`README.md` |
+| 声明位置 | `NOTICE`、每个源文件头部、`gate64 version` 输出、管理后台页脚、`README.md` 和 `README.zh-CN.md` |
 | 自动检查 | `scripts/copyright.sh check`（`make check` 和 CI 都会运行） |
 
 默认的版权人取自仓库所有者的 GitHub 名称。如果代码实际归属某个人或某家公司，请按下文「修改版权人」改成真实的权利人名称。
@@ -66,7 +66,7 @@ scripts/copyright.sh set "某某科技有限公司"          # 只改版权人
 scripts/copyright.sh set "张三" 2026-2027           # 同时改年份
 ```
 
-脚本会更新 `NOTICE`、所有源文件头部、`internal/version/version.go`、本文档和 `README.md`，最后自动检查一遍。`LICENSE` 不会被改动。
+脚本会更新 `NOTICE`、所有源文件头部、`internal/version/version.go`、本文档和两份 README（`README.md`、`README.zh-CN.md`），最后自动检查一遍。`LICENSE` 不会被改动。
 
 选择版权人时注意：
 
@@ -106,7 +106,7 @@ Apache-2.0 第 6 条明确不授予商标权：别人可以按许可证使用代
 - [x] `NOTICE`：`gate64` / `Copyright 2026 polyahub`
 - [x] 所有源文件：版权行 + `SPDX-License-Identifier: Apache-2.0`
 - [x] `gate64 version` 与管理后台页脚显示版权和许可证
-- [x] `README.md` 中的许可证说明
+- [x] `README.md`（英文）和 `README.zh-CN.md`（中文）中的许可证说明
 - [x] `scripts/copyright.sh check` 自动检查（`make check`、CI）
 
 > 以上为一般性说明，不构成法律意见；涉及商业合同或权属争议时，请咨询专业律师。
