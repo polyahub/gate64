@@ -1,0 +1,47 @@
+# Copyright 2026 polyahub
+# SPDX-License-Identifier: Apache-2.0
+#
+# systemd unit for gate64. After `make install`:
+#   systemctl daemon-reload
+#   systemctl enable --now gate64
+#   journalctl -u gate64        # the first start logs where the initial admin password is
+
+[Unit]
+Description=gate64 NAT64 gateway
+Documentation=https://github.com/polyahub/gate64
+Wants=network-online.target
+After=network-online.target nftables.service firewalld.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gate64 run -config /etc/gate64/gate64.conf
+# Rebuild the nftables table from the stored whitelist.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+StateDirectory=gate64
+StateDirectoryMode=0700
+UMask=0077
+
+# gate64 runs as root, limited to the capabilities it needs: network
+# administration (TUN device, routes, nftables, forwarding sysctls) and
+# binding port 53 for DNS64.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

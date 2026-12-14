@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!--
+  Copyright 2026 polyahub
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>gate64 管理后台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="login-form" class="card login-card">
+    <h1><span class="brand-mark">gate64</span> 管理后台</h1>
+    <p class="muted">NAT64 网关 · 让只有 IPv6 地址的虚拟机访问 IPv4</p>
+    <label>用户名
+      <input name="username" autocomplete="username" value="admin" required maxlength="64">
+    </label>
+    <label>密码
+      <input name="password" type="password" autocomplete="current-password" required maxlength="128">
+    </label>
+    <p id="login-error" class="form-error" role="alert" hidden></p>
+    <button type="submit" class="primary wide">登录</button>
+    <p class="hint">首次启动时会生成随机初始密码，保存在状态目录下的
+      <code>initial-admin-password</code> 文件中（默认
+      <code>/var/lib/gate64/initial-admin-password</code>）。
+      也可以在网关上运行 <code>gate64 passwd</code> 设置密码。</p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">gate64</span><small>NAT64 网关</small></div>
+    <nav id="nav" aria-label="主导航">
+      <a href="#/dashboard" data-page="dashboard">概览</a>
+      <a href="#/whitelist" data-page="whitelist">白名单</a>
+      <a href="#/clients" data-page="clients">客户端</a>
+      <a href="#/audit" data-page="audit">操作日志</a>
+      <a href="#/account" data-page="account">账号</a>
+    </nav>
+    <div class="user">
+      <span id="user-name"></span>
+      <button id="logout" type="button" class="ghost small">退出</button>
+    </div>
+  </header>
+  <div id="banners"></div>
+  <main id="view"></main>
+  <footer id="footer"></footer>
+</div>
+
+<div id="toasts" aria-live="polite"></div>
+<dialog id="dialog"></dialog>
+</body>
+</html>
