@@ -24,6 +24,7 @@ import (
 
 	"github.com/polyahub/gate64/internal/auth"
 	"github.com/polyahub/gate64/internal/config"
+	"github.com/polyahub/gate64/internal/conntrack"
 	"github.com/polyahub/gate64/internal/dns64"
 	"github.com/polyahub/gate64/internal/firewall"
 	"github.com/polyahub/gate64/internal/nat64"
@@ -75,6 +76,11 @@ func New(cfg *config.Config, log *slog.Logger) (*Gateway, error) {
 	p, err := pool.New(cfg.Pool4, []netip.Addr{cfg.Addr4}, cfg.MappingReuseAfter)
 	if err != nil {
 		return nil, err
+	}
+	if n := cfg.MaxMappingsPer64; n < 0 {
+		p.SetMaxPer64(max(p.Capacity()/2, 1))
+	} else {
+		p.SetMaxPer64(n)
 	}
 	g.pool = p
 	g.tr, err = nat64.New(nat64.Config{
@@ -212,6 +218,11 @@ func (g *Gateway) Run(ctx context.Context) error {
 	} else if n > 0 {
 		g.log.Info("restored address mappings", "count", n)
 	}
+	// From now on the saved idle times are stale until the clean save at
+	// shutdown: a crash must not reuse them.
+	if err := g.pool.Save(mappingsPath, false); err != nil {
+		g.log.Warn("could not save address mappings", "err", err)
+	}
 
 	// The whitelist must be in force before the TUN device gets a packet.
 	// The rules match the device by name, so the table can come first.
@@ -319,7 +330,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	}
 	dev.Close()
 	wg.Wait()
-	if err := g.pool.Save(mappingsPath); err != nil {
+	if err := g.pool.Save(mappingsPath, true); err != nil {
 		g.log.Warn("could not save address mappings", "err", err)
 	}
 	g.log.Info("gate64 stopped")
@@ -436,7 +447,7 @@ func (g *Gateway) housekeeping(ctx context.Context, mappingsPath string) {
 			}
 		case <-saveTick.C:
 			if g.pool.Dirty() {
-				if err := g.pool.Save(mappingsPath); err != nil {
+				if err := g.pool.Save(mappingsPath, false); err != nil {
 					g.log.Warn("could not save address mappings", "err", err)
 				}
 			}
@@ -482,7 +493,17 @@ func (g *Gateway) Status() web.Status {
 			Local:      g.stats.Local.Load(),
 			Drops:      g.stats.Drops(),
 		},
-		Pool: web.PoolInfo{Prefix: c.Pool4.String(), Capacity: g.pool.Capacity(), Used: g.pool.Len()},
+		Pool: web.PoolInfo{
+			Prefix:      c.Pool4.String(),
+			Capacity:    g.pool.Capacity(),
+			Used:        g.pool.Len(),
+			MaxPer64:    g.pool.MaxPer64(),
+			Quarantined: g.pool.Quarantined(),
+			Top:         []web.PrefixUsage{},
+		},
+	}
+	for _, u := range g.pool.TopPrefixes(5) {
+		s.Pool.Top = append(s.Pool.Top, web.PrefixUsage{Prefix: u.Prefix.String(), Count: u.Count})
 	}
 	for _, p := range c.DenyIPv4 {
 		s.Config.DenyIPv4 = append(s.Config.DenyIPv4, p.String())
@@ -536,9 +557,40 @@ func (g *Gateway) Mappings() []web.Mapping {
 			LastSeen: m.LastSeen,
 			Out:      m.Out,
 			In:       m.In,
+			Revoked:  m.Revoked,
 		}
 	}
 	return out
+}
+
+// ReleaseMappings implements web.Backend. The released clients get new
+// pool addresses with their next packet, and their live connections end.
+// A released address goes to another client only once the kernel holds no
+// connection for it: they are deleted now, and once more a little later,
+// in case the translator was just sending a packet from the address.
+func (g *Gateway) ReleaseMappings(ipv6s []netip.Addr, revoked bool) web.ReleaseResult {
+	v4s := g.pool.Release(ipv6s, revoked)
+	res := web.ReleaseResult{Released: len(v4s)}
+	if len(v4s) == 0 {
+		return res
+	}
+	n, err := conntrack.DeleteBySource(v4s)
+	if err != nil {
+		g.log.Warn("released address mappings, but could not delete their connections from the kernel: the addresses are reused only after mapping_reuse_after",
+			"count", len(v4s), "err", err)
+		res.Warning = "映射已释放，但未能清除内核中的连接记录：这些地址要闲置满 mapping_reuse_after 后才会分配给其他客户端。"
+		return res
+	}
+	g.log.Info("released address mappings", "count", len(v4s), "connections", n)
+	go func() {
+		time.Sleep(2 * time.Second)
+		if _, err := conntrack.DeleteBySource(v4s); err != nil {
+			g.log.Warn("could not delete the connections of released addresses", "err", err)
+			return
+		}
+		g.pool.Free(v4s)
+	}()
+	return res
 }
 
 // Denied implements web.Backend.

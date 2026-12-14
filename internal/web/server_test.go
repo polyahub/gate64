@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +45,8 @@ func (f fakeBackend) Status() Status {
 			Addr4: "198.18.0.1", Addr6: "64:ff9b::c612:1", FragMTU6: 1280, MSSClamp: true, AdminListen: "127.0.0.1:8064"},
 		Traffic: TrafficInfo{In6: 1200, Out4: 1190, OutBytes4: 1 << 20, In4: 1100, Out6: 1100, OutBytes6: 3 << 20,
 			Drops: map[string]uint64{"policy": 3, "malformed": 0}},
-		Pool:     PoolInfo{Prefix: "198.18.0.0/16", Capacity: 65533, Used: 2},
+		Pool: PoolInfo{Prefix: "198.18.0.0/16", Capacity: 65533, Used: 2, MaxPer64: 32766,
+			Top: []PrefixUsage{{Prefix: "2001:db8:1::/64", Count: 2}}},
 		ACL:      acl,
 		Firewall: FWInfo{OK: true},
 	}
@@ -52,8 +54,27 @@ func (f fakeBackend) Status() Status {
 
 func (fakeBackend) Mappings() []Mapping {
 	now := time.Now()
-	return []Mapping{{IPv6: "2001:db8:1::10", IPv4: "198.18.0.2", MAC: "52:54:00:00:00:10",
-		Created: now.Add(-time.Hour), LastSeen: now.Add(-5 * time.Second), Out: 10, In: 9}}
+	return []Mapping{
+		{IPv6: "2001:db8:1::10", IPv4: "198.18.0.2", MAC: "52:54:00:00:00:10",
+			Created: now.Add(-time.Hour), LastSeen: now.Add(-5 * time.Second), Out: 10, In: 9},
+		{IPv6: "2001:db8:1::77", IPv4: "198.18.0.3", Created: now.Add(-2 * time.Hour),
+			LastSeen: now.Add(-time.Hour), Out: 3, In: 1, Revoked: true},
+	}
+}
+
+// ReleaseMappings knows the mapping of 2001:db8:1::10 and two revoked
+// ones.
+func (fakeBackend) ReleaseMappings(ipv6s []netip.Addr, revoked bool) ReleaseResult {
+	n := 0
+	for _, a := range ipv6s {
+		if a == netip.MustParseAddr("2001:db8:1::10") {
+			n++
+		}
+	}
+	if revoked {
+		n += 2
+	}
+	return ReleaseResult{Released: n}
 }
 
 func (fakeBackend) Denied() ([]Denied, error) {
@@ -224,6 +245,37 @@ func TestStaticAndHeaders(t *testing.T) {
 	expect(t, w, http.StatusNotFound, "unknown API")
 	if w.Header().Get("Cache-Control") != "no-store" {
 		t.Error("API responses must not be cached")
+	}
+}
+
+func TestReleaseMappings(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	expect(t, c.login(testPassword), http.StatusOK, "login")
+	csrf := c.csrf
+	c.csrf = ""
+	expect(t, c.do("DELETE", "/api/mappings/2001:db8:1::10", nil), http.StatusForbidden, "release without CSRF token")
+	expect(t, c.do("POST", "/api/mappings/release-revoked", nil), http.StatusForbidden, "bulk release without CSRF token")
+	c.csrf = csrf
+	expect(t, c.do("DELETE", "/api/mappings/not-an-address", nil), http.StatusBadRequest, "bad address")
+	expect(t, c.do("DELETE", "/api/mappings/192.0.2.1", nil), http.StatusBadRequest, "IPv4 address")
+	expect(t, c.do("DELETE", "/api/mappings/2001:db8:9::9", nil), http.StatusNotFound, "client without a mapping")
+	w := c.do("DELETE", "/api/mappings/2001:db8:1::10", nil)
+	expect(t, w, http.StatusOK, "release")
+	if !strings.Contains(w.Body.String(), `"released":1`) {
+		t.Errorf("release answered %s", w.Body)
+	}
+	w = c.do("POST", "/api/mappings/release-revoked", nil)
+	expect(t, w, http.StatusOK, "release revoked")
+	if !strings.Contains(w.Body.String(), `"released":2`) {
+		t.Errorf("bulk release answered %s", w.Body)
+	}
+	var actions []string
+	for _, a := range e.srv.opt.Store.AuditLog() {
+		actions = append(actions, a.Action)
+	}
+	if got := strings.Join(actions, " "); !strings.Contains(got, "mapping.release") || !strings.Contains(got, "mapping.release_revoked") {
+		t.Errorf("audit log: %s", got)
 	}
 }
 

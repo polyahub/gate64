@@ -123,6 +123,8 @@
   const AUDIT_ACTIONS = {
     login: '登录',
     'login.fail': '登录失败',
+    'mapping.release': '释放地址映射',
+    'mapping.release_revoked': '释放已撤销的映射',
     'password.change': '修改密码',
     'whitelist.add': '添加规则',
     'whitelist.import': '批量导入',
@@ -716,16 +718,36 @@
         return;
       }
       const maps = m.mappings.sort((a, b) => new Date(b.last_seen) - new Date(a.last_seen));
-      clear(active).append(table(['IPv6 地址', 'MAC 地址', '映射的 IPv4', { text: '发出包', class: 'num' }, { text: '收到包', class: 'num' }, '最后活动', '首次出现'],
+      const revoked = maps.filter((x) => x.revoked).length;
+      releaseRevoked.hidden = revoked === 0;
+      releaseRevoked.textContent = `释放全部已撤销的映射（${revoked} 个）`;
+      clear(active).append(table(['IPv6 地址', 'MAC 地址', '映射的 IPv4', '状态', { text: '发出包', class: 'num' }, { text: '收到包', class: 'num' }, '最后活动', '首次出现', ''],
         maps.map((x) => h('tr', null,
           h('td', { class: 'mono', text: x.ipv6 }),
           h('td', { class: 'mono', text: x.mac || '—' }),
           h('td', { class: 'mono', text: x.ipv4 }),
+          h('td', { class: 'nowrap' }, x.revoked
+            ? h('span', { class: 'badge warn', text: '已撤销', title: '已不在白名单中，回程流量被丢弃' })
+            : h('span', { class: 'badge ok', text: '正常' })),
           h('td', { class: 'num', text: fmtNum(x.packets_out) }),
           h('td', { class: 'num', text: fmtNum(x.packets_in) }),
           h('td', { class: 'nowrap', text: fmtAgo(x.last_seen), title: fmtTime(x.last_seen) }),
-          h('td', { class: 'nowrap small muted', text: fmtTime(x.created) }))),
+          h('td', { class: 'nowrap small muted', text: fmtTime(x.created) }),
+          h('td', { class: 'actions' }, h('button', {
+            type: 'button',
+            class: 'small',
+            onclick: (ev) => busy(ev.currentTarget, () => release(x)),
+          }, '释放')))),
         '还没有客户端使用过网关'));
+      const pool = S.status && S.status.pool;
+      if (pool) {
+        const parts = [pool.max_per_64 ? `每个 /64 网段最多占用 ${fmtNum(pool.max_per_64)} 个池地址` : '每个 /64 网段占用的池地址不限'];
+        if (pool.top_prefixes && pool.top_prefixes.length) {
+          parts.push('占用最多的网段：' + pool.top_prefixes.map((u) => `${u.prefix}（${fmtNum(u.count)} 个）`).join('、'));
+        }
+        if (pool.quarantined) parts.push(`${fmtNum(pool.quarantined)} 个刚释放的地址暂不分配`);
+        usage.textContent = parts.join('；') + '。';
+      }
       clear(denied).append(table(['IPv6 地址', 'MAC 地址', '最近一次被拒绝', ''],
         d.denied.map((x) => h('tr', null,
           h('td', { class: 'mono', text: x.ipv6 }),
@@ -735,13 +757,29 @@
         '最近一小时内没有被拒绝的客户端'));
     }
 
+    async function release(x) {
+      if (!window.confirm(`确定释放 ${x.ipv6} 的地址映射（${x.ipv4}）吗？\n该客户端正在进行的连接可能中断，它下次访问时会分配到新的池地址。`)) return;
+      const r = await api('DELETE', `/api/mappings/${encodeURIComponent(x.ipv6)}`);
+      toast(r.warning || `已释放 ${x.ipv6} 的地址映射`, r.warning ? 'warn' : undefined);
+      await load();
+    }
+
+    const releaseRevoked = h('button', { type: 'button', hidden: true });
+    releaseRevoked.addEventListener('click', () => busy(releaseRevoked, async () => {
+      if (!window.confirm('释放所有已撤销的映射吗？\n这些客户端已不在白名单中，释放后它们占用的池地址可以分配给其他客户端。')) return;
+      const r = await api('POST', '/api/mappings/release-revoked');
+      toast(r.warning || `已释放 ${r.released} 个地址映射`, r.warning ? 'warn' : undefined);
+      await load();
+    }));
+    const usage = h('p', { class: 'hint' });
+
     refresh.addEventListener('click', () => busy(refresh, load));
     view.append(
       pageHead('客户端', h('span', { class: 'hint', text: '每 10 秒自动刷新' }), refresh),
       h('div', { class: 'card' }, h('h2', { text: '最近被白名单拒绝的客户端' }), denied,
-        h('p', { class: 'hint', text: '记录最近一小时内被拒绝的客户端。没有 MAC 地址的记录来自不在同一二层网络的客户端，只能按 IPv6 地址放行。' })),
-      h('div', { class: 'card' }, h('h2', { text: '活动客户端（地址映射）' }), active,
-        h('p', { class: 'hint', text: '每个使用过网关的 IPv6 客户端会分配到地址池中的一个 IPv4 地址，长时间不活动后可被回收给其他客户端。MAC 地址来自网关的邻居表。' })),
+        h('p', { class: 'hint', text: '记录最近一小时内被拒绝的客户端。经过路由器转发的客户端，这里显示的是路由器的 MAC 地址：请按 IPv6 地址放行它们，「放行 MAC」会放行这台路由器后面的所有主机。没有 MAC 地址的记录来自非以太网链路。' })),
+      h('div', { class: 'card' }, h('h2', { text: '活动客户端（地址映射）' }), h('div', { class: 'toolbar' }, releaseRevoked), active, usage,
+        h('p', { class: 'hint', text: '每个使用过网关的 IPv6 客户端会分配到地址池中的一个 IPv4 地址，长时间不活动后可被回收给其他客户端。「释放」立即收回地址（先清除内核中该地址的连接记录），该客户端的连接可能中断。MAC 地址来自网关的邻居表。' })),
     );
     load();
     S.pageTimer = setInterval(() => {

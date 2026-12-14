@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -113,6 +114,8 @@ func New(opt Options) *Server {
 	s.mux.HandleFunc("POST /api/password", s.authed(s.handlePassword))
 	s.mux.HandleFunc("GET /api/status", s.authed(s.handleStatus))
 	s.mux.HandleFunc("GET /api/mappings", s.authed(s.handleMappings))
+	s.mux.HandleFunc("DELETE /api/mappings/{ipv6}", s.authed(s.handleRelease))
+	s.mux.HandleFunc("POST /api/mappings/release-revoked", s.authed(s.handleReleaseRevoked))
 	s.mux.HandleFunc("GET /api/denied", s.authed(s.handleDenied))
 	s.mux.HandleFunc("GET /api/whitelist", s.authed(s.handleWhitelist))
 	s.mux.HandleFunc("POST /api/whitelist", s.authed(s.handleAdd))
@@ -464,6 +467,29 @@ func (s *Server) handleMappings(w http.ResponseWriter, r *http.Request, _ *sessi
 		m = []Mapping{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mappings": m})
+}
+
+func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request, sess *session) {
+	a, err := netip.ParseAddr(r.PathValue("ipv6"))
+	if err != nil || !a.Is6() || a.Zone() != "" {
+		writeError(w, http.StatusBadRequest, "无效的 IPv6 地址")
+		return
+	}
+	res := s.opt.Backend.ReleaseMappings([]netip.Addr{a}, false)
+	if res.Released == 0 {
+		writeError(w, http.StatusNotFound, "这个客户端没有地址映射")
+		return
+	}
+	s.opt.Store.Record(s.actor(r, sess), "mapping.release", "释放 "+a.String()+" 的地址映射")
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReleaseRevoked(w http.ResponseWriter, r *http.Request, sess *session) {
+	res := s.opt.Backend.ReleaseMappings(nil, true)
+	if res.Released > 0 {
+		s.opt.Store.Record(s.actor(r, sess), "mapping.release_revoked", "释放 "+strconv.Itoa(res.Released)+" 个已撤销的地址映射")
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDenied(w http.ResponseWriter, r *http.Request, _ *session) {

@@ -287,6 +287,7 @@ dialog .buttons button + button { margin-left: 0; }
 #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 20; max-width: min(420px, calc(100vw - 40px)); }
 .toast { padding: 10px 14px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--ok); box-shadow: 0 4px 16px rgba(0, 0, 0, .15); transition: opacity .5s; }
 .toast.error { border-left-color: var(--bad); }
+.toast.warn { border-left-color: var(--warn); }
 .toast.fade { opacity: 0; }
 .toast ul { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
 
@@ -297,3 +298,5 @@ dialog .buttons button + button { margin-left: 0; }
   .form-row { grid-template-columns: 1fr; }
   .cols { grid-template-columns: 1fr; }
 }
+.toolbar { display: flex; justify-content: flex-end; }
+.toolbar > button { margin-bottom: 10px; }

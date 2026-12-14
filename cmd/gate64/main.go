@@ -178,6 +178,14 @@ func cmdCheck(args []string) error {
 	fmt.Printf("  wan_interface      = %q\n", cfg.WANInterface)
 	fmt.Printf("  nft_table          = %s\n", cfg.NftTable)
 	fmt.Printf("  new_sources_per_mac = %d\n", cfg.NewSourcesPerMAC)
+	switch n := cfg.MaxMappingsPer64; {
+	case n < 0:
+		fmt.Printf("  max_mappings_per_64 = auto (half the pool)\n")
+	case n == 0:
+		fmt.Printf("  max_mappings_per_64 = 0 (no limit)\n")
+	default:
+		fmt.Printf("  max_mappings_per_64 = %d\n", n)
+	}
 	fmt.Printf("  admin_listen       = %s\n", cfg.AdminListen)
 	fmt.Printf("  state_dir          = %s\n", cfg.StateDir)
 	if len(cfg.DNS64Listen) > 0 {

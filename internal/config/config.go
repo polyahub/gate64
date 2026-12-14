@@ -38,7 +38,10 @@ type Config struct {
 	AllowPrivateIPv4  bool
 	DenyIPv4          []netip.Prefix
 	MappingReuseAfter time.Duration
-	ICMPRate          int
+	// MaxMappingsPer64 limits the pool addresses that the clients of one
+	// /64 hold together: -1 (auto) for half the pool, 0 for no limit.
+	MaxMappingsPer64 int
+	ICMPRate         int
 
 	// Kernel / firewall
 	WANInterface string
@@ -69,6 +72,7 @@ func Default() *Config {
 		Pool4:             netip.MustParsePrefix("198.18.0.0/16"),
 		FragMTU6:          1280,
 		MappingReuseAfter: 121 * time.Hour,
+		MaxMappingsPer64:  -1,
 		ICMPRate:          100,
 		MSSClamp:          true,
 		NftTable:          "gate64",
@@ -178,6 +182,12 @@ func (c *Config) set(k, v string) error {
 		c.DenyIPv4, err = parsePrefixes(v)
 	case "mapping_reuse_after":
 		c.MappingReuseAfter, err = time.ParseDuration(v)
+	case "max_mappings_per_64":
+		if v == "auto" {
+			c.MaxMappingsPer64 = -1
+		} else if c.MaxMappingsPer64, err = strconv.Atoi(v); err == nil && c.MaxMappingsPer64 < 0 {
+			err = errors.New("must be auto, 0 (no limit) or a positive number")
+		}
 	case "icmp_rate":
 		c.ICMPRate, err = strconv.Atoi(v)
 	case "wan_interface":

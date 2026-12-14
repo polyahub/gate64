@@ -405,6 +405,37 @@ check "vm1 passes" py vm1 udp-echo "$DST" 64
 check "TCP download 1 MiB" py vm1 tcp-get "$DST" 1048576
 check "vm2 is refused" py vm2 udp-blocked "$DST"
 
+# ---------------------------------------------------------------------
+log "releasing an address mapping"
+# A released address may go to another client only once the kernel holds
+# no connection for it: a reply to one would reach the new owner.
+env SRC=2001:db8:1::10 ip netns exec g64-vm1 python3 "$HELPER" tcp-get "$DST" 400000000 >"$WORK/download.log" 2>&1 &
+dl=$!
+PIDS+=("$dl")
+n=0
+for _ in $(seq 50); do
+	n=$(py gw ct-count "$v4")
+	[ "$n" -gt 0 ] && break
+	sleep 0.1
+done
+[ "$n" -gt 0 ] || fail "no connection of $v4 in the kernel during the download"
+ok "the kernel tracks $n connection(s) of vm1's pool address $v4 during a download"
+res=$(api DELETE /api/mappings/2001:db8:1::10)
+echo "$res" | json '"warning" not in d and d["released"] == 1 or sys.exit(1)' >/dev/null ||
+	fail "release answered $res"
+left=$(py gw ct-count "$v4")
+[ "$left" = 0 ] || fail "$left connection(s) of $v4 left in the kernel after the release"
+ok "releasing vm1's mapping deletes the kernel's connections of $v4"
+sleep 3
+q=$(api GET /api/status | json 'd["pool"]["quarantined"]')
+[ "$q" = 0 ] || fail "$q released address(es) still quarantined"
+[ "$(py gw ct-count "$v4")" = 0 ] || fail "connections of $v4 came back"
+ok "the released address is free again, with no connection left in the kernel"
+kill "$dl" 2>/dev/null || true
+wait "$dl" 2>/dev/null || true
+check "vm1 gets a new mapping and passes" env SRC=2001:db8:1::10 ip netns exec g64-vm1 python3 "$HELPER" udp-echo "$DST" 64
+check "the release is in the audit log" bash -c "ip netns exec g64-gw python3 '$HELPER' api '$API' '$STATE' GET /api/audit | grep -q mapping.release"
+
 log "stop"
 stop_gw
 check_clean

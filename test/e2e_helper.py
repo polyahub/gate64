@@ -40,6 +40,9 @@ Attacks:
                                 COUNT UDP datagrams to DST, each from its own
                                 source address in its own /64, sent as raw
                                 Ethernet frames to GWMAC
+Kernel state:
+    ct-count SRC                print how many IPv4 connections the kernel
+                                tracks with original source SRC
 """
 import hashlib
 import ipaddress
@@ -532,7 +535,55 @@ def spray(iface, gwmac, count, dst, dport):
     print(f"sent {count} datagrams from {count} different /64s")
 
 
+def ct_count(src):
+    """Dumps the kernel's IPv4 connection tracking table over netlink
+    (ctnetlink), independently of gate64's own implementation."""
+    netlink_netfilter, ctnetlink, ct_get, dump = 12, 1, 1, 0x300
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, netlink_netfilter)
+    s.bind((0, 0))
+    body = struct.pack("BBH", socket.AF_INET, 0, 0)
+    s.send(struct.pack("=IHHII", 16 + len(body), ctnetlink << 8 | ct_get, 1 | dump, 1, 0) + body)
+    want = socket.inet_aton(src)
+
+    def attrs(b):
+        while len(b) >= 4:
+            length, typ = struct.unpack_from("=HH", b)
+            if length < 4 or length > len(b):
+                return
+            yield typ & 0x3FFF, b[4:length]
+            b = b[(length + 3) & ~3:]
+
+    def orig_src(payload):
+        for typ, tup in attrs(payload):
+            if typ == 1:  # CTA_TUPLE_ORIG
+                for t2, ip in attrs(tup):
+                    if t2 == 1:  # CTA_TUPLE_IP
+                        for t3, v in attrs(ip):
+                            if t3 == 1:  # CTA_IP_V4_SRC
+                                return v
+        return None
+
+    n = 0
+    while True:
+        data, off = s.recv(1 << 20), 0
+        while off + 16 <= len(data):
+            length, typ = struct.unpack_from("=IH", data, off)
+            if length < 16:
+                fail("ct-count: bad netlink message")
+            if typ == 3:  # NLMSG_DONE
+                print(n)
+                return
+            if typ == 2:  # NLMSG_ERROR
+                err = struct.unpack_from("=i", data, off + 16)[0]
+                if err:
+                    fail(f"ct-count: netlink error {err}")
+            elif orig_src(data[off + 20:off + length]) == want:
+                n += 1
+            off += (length + 3) & ~3
+
+
 COMMANDS = {
+    "ct-count": (ct_count, [str]),
     "spoof-udp": (spoof_udp, [str, int, str, int]),
     "spoof-syn": (spoof_syn, [str, int, str, int, float]),
     "udp-silent": (udp_silent, [int, float]),

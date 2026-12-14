@@ -3,13 +3,28 @@
 
 package web
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 // Backend gives the admin server access to the running gateway.
 type Backend interface {
 	Status() Status
 	Mappings() []Mapping
 	Denied() ([]Denied, error)
+	// ReleaseMappings releases the address mappings of the IPv6 clients
+	// in ipv6s, or with revoked set of all revoked clients.
+	ReleaseMappings(ipv6s []netip.Addr, revoked bool) ReleaseResult
+}
+
+// ReleaseResult reports released address mappings.
+type ReleaseResult struct {
+	Released int `json:"released"`
+	// Warning is set when the kernel's connections could not be deleted:
+	// the addresses then stay reserved until they have been idle long
+	// enough.
+	Warning string `json:"warning,omitempty"`
 }
 
 // Status is the dashboard snapshot.
@@ -59,9 +74,18 @@ type TrafficInfo struct {
 
 // PoolInfo describes IPv4 pool usage.
 type PoolInfo struct {
-	Prefix   string `json:"prefix"`
-	Capacity int    `json:"capacity"`
-	Used     int    `json:"used"`
+	Prefix      string        `json:"prefix"`
+	Capacity    int           `json:"capacity"`
+	Used        int           `json:"used"`
+	MaxPer64    int           `json:"max_per_64"`  // 0: no limit
+	Quarantined int           `json:"quarantined"` // released, not reusable yet
+	Top         []PrefixUsage `json:"top_prefixes"`
+}
+
+// PrefixUsage is the number of mappings of one /64.
+type PrefixUsage struct {
+	Prefix string `json:"prefix"`
+	Count  int    `json:"count"`
 }
 
 // ACLInfo describes the whitelist.
@@ -100,6 +124,7 @@ type Mapping struct {
 	LastSeen time.Time `json:"last_seen"`
 	Out      uint64    `json:"packets_out"`
 	In       uint64    `json:"packets_in"`
+	Revoked  bool      `json:"revoked"`
 }
 
 // Denied is a client recently refused by the whitelist.

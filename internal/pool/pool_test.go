@@ -72,6 +72,7 @@ func TestReuseAfterIdle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.Map4(a) // a reply: the kernel may hold a long-lived connection
 	c.t = c.t.Add(time.Hour)
 	if _, err := p.Map6(v6(2), true); err == nil {
 		t.Fatal("address reused before reuseAfter")
@@ -89,6 +90,67 @@ func TestReuseAfterIdle(t *testing.T) {
 	}
 	if _, err := p.Map6(v6(1), false); err == nil {
 		t.Fatal("evicted client still mapped")
+	}
+}
+
+// A client that never got a reply can have no long-lived connection in the
+// kernel: its address is reusable after UnrepliedReuseAfter.
+func TestUnrepliedReclaimedEarly(t *testing.T) {
+	p, c := newPool(t, "192.168.255.0/30", 2*time.Hour)
+	a, _ := p.Map6(v6(1), true)
+	c.t = c.t.Add(UnrepliedReuseAfter - time.Minute)
+	if _, err := p.Map6(v6(2), true); err == nil {
+		t.Fatal("address reused before UnrepliedReuseAfter")
+	}
+	c.t = c.t.Add(2 * time.Minute)
+	if b, err := p.Map6(v6(2), true); err != nil || b != a {
+		t.Fatalf("unreplied mapping not reclaimed: %s %v", b, err)
+	}
+	// Now v6(2) gets a reply: no early reuse any more.
+	p.Map4(a)
+	c.t = c.t.Add(time.Hour)
+	if _, err := p.Map6(v6(3), true); err == nil {
+		t.Fatal("a mapping that got replies was reclaimed early")
+	}
+}
+
+func TestPer64Limit(t *testing.T) {
+	p, c := newPool(t, "192.168.255.0/24", 2*time.Hour)
+	p.SetMaxPer64(3)
+	in := func(net, host int) netip.Addr { return netip.MustParseAddr(fmt.Sprintf("2001:db8:%x::%x", net, host)) }
+	var first netip.Addr
+	for i := 1; i <= 3; i++ {
+		a, err := p.Map6(in(1, i), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			first = a
+		}
+		c.t = c.t.Add(time.Second)
+	}
+	if _, err := p.Map6(in(1, 4), true); !errors.Is(err, nat64.ErrQuota) {
+		t.Fatalf("4th address of the /64: %v, want ErrQuota", err)
+	}
+	if _, err := p.Map6(in(2, 1), true); err != nil {
+		t.Fatalf("another /64 was refused: %v", err)
+	}
+	// Once its least recently used mapping is reusable, the /64 gets that
+	// address, but only once a second.
+	c.t = c.t.Add(UnrepliedReuseAfter)
+	if a, err := p.Map6(in(1, 4), true); err != nil || a != first {
+		t.Fatalf("got %s %v, want the address %s of the idle mapping", a, err, first)
+	}
+	if _, err := p.Map6(in(1, 5), true); !errors.Is(err, nat64.ErrQuota) {
+		t.Fatalf("second reclaim in the same second: %v, want ErrQuota", err)
+	}
+	c.t = c.t.Add(time.Second)
+	if _, err := p.Map6(in(1, 5), true); err != nil {
+		t.Fatalf("reclaim a second later: %v", err)
+	}
+	top := p.TopPrefixes(5)
+	if len(top) != 2 || top[0].Prefix.String() != "2001:db8:1::/64" || top[0].Count != 3 || top[1].Count != 1 {
+		t.Fatalf("TopPrefixes = %v", top)
 	}
 }
 
@@ -115,7 +177,7 @@ func TestSaveLoad(t *testing.T) {
 	if !p.Dirty() {
 		t.Fatal("pool not dirty after allocations")
 	}
-	if err := p.Save(path); err != nil {
+	if err := p.Save(path, false); err != nil {
 		t.Fatal(err)
 	}
 	if p.Dirty() {
@@ -149,15 +211,127 @@ func TestSaveLoad(t *testing.T) {
 	}
 }
 
-func TestRelease(t *testing.T) {
-	p, _ := newPool(t, "192.168.255.0/30", 100*time.Hour)
+// After a clean shutdown, idle times continue where they stopped: the
+// downtime does not count as idle. After a crash everything counts as just
+// used.
+func TestRestartKeepsIdleTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mappings.json")
+	p, c := newPool(t, "192.168.255.0/24", 121*time.Hour)
 	a, _ := p.Map6(v6(1), true)
-	if !p.Release(v6(1)) {
-		t.Fatal("Release returned false")
+	p.Map4(a)
+	p.Map6(v6(2), true) // never replied
+	c.t = c.t.Add(100 * time.Hour)
+	if err := p.Save(path, true); err != nil {
+		t.Fatal(err)
 	}
-	b, err := p.Map6(v6(2), true)
-	if err != nil || b != a {
-		t.Fatalf("released address not reused: %s %v", b, err)
+
+	q, qc := newPool(t, "192.168.255.0/24", 121*time.Hour)
+	qc.t = c.t.Add(48 * time.Hour) // 48 hours of downtime
+	if n, err := q.Load(path); err != nil || n != 2 {
+		t.Fatalf("Load = %d, %v", n, err)
+	}
+	for _, m := range q.Mappings() {
+		if idle := qc.t.Sub(m.LastSeen); idle != 100*time.Hour {
+			t.Fatalf("%s restored with %v idle, want 100h", m.IPv6, idle)
+		}
+	}
+	// v6(1) got replies: still 21h to go. v6(2) never did: reusable.
+	q.mu.Lock()
+	r1, r2 := q.reusable(q.by6[v6(1)], qc.t.Unix()), q.reusable(q.by6[v6(2)], qc.t.Unix())
+	q.mu.Unlock()
+	if r1 || !r2 {
+		t.Fatalf("reusable after restart: %v %v, want false true", r1, r2)
+	}
+
+	// The save right after Load is not clean: a crash now restores every
+	// mapping as just used and replied.
+	if err := q.Save(path, false); err != nil {
+		t.Fatal(err)
+	}
+	r, rc := newPool(t, "192.168.255.0/24", 121*time.Hour)
+	rc.t = qc.t.Add(time.Hour)
+	if n, err := r.Load(path); err != nil || n != 2 {
+		t.Fatalf("Load after a crash = %d, %v", n, err)
+	}
+	for _, m := range r.Mappings() {
+		if !m.LastSeen.Equal(rc.t) {
+			t.Fatalf("after a crash %s restored as last seen %v, want now", m.IPv6, m.LastSeen)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.by6[v6(2)].replied {
+		t.Fatal("after a crash a mapping was restored as never replied")
+	}
+}
+
+// A released address stays quarantined until Free, also across a restart,
+// or until it has been idle for ReuseAfter.
+func TestReleaseQuarantine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mappings.json")
+	p, c := newPool(t, "192.168.255.0/30", 2*time.Hour)
+	a, _ := p.Map6(v6(1), true)
+	p.Map4(a)
+	if got := p.Release([]netip.Addr{v6(1), v6(9)}, false); len(got) != 1 || got[0] != a {
+		t.Fatalf("Release = %v, want [%s]", got, a)
+	}
+	if _, err := p.Map6(v6(1), false); err == nil {
+		t.Fatal("released client still mapped")
+	}
+	if _, ok := p.Map4(a); ok {
+		t.Fatal("return traffic translated for a released address")
+	}
+	if _, err := p.Map6(v6(2), true); err == nil {
+		t.Fatal("quarantined address handed out before Free")
+	}
+	if p.Quarantined() != 1 {
+		t.Fatalf("Quarantined = %d", p.Quarantined())
+	}
+	if err := p.Save(path, true); err != nil {
+		t.Fatal(err)
+	}
+	q, qc := newPool(t, "192.168.255.0/30", 2*time.Hour)
+	qc.t = c.t.Add(24 * time.Hour)
+	q.Load(path)
+	if _, err := q.Map6(v6(2), true); err == nil {
+		t.Fatal("quarantine lost across a restart")
+	}
+	q.Free([]netip.Addr{a})
+	if b, err := q.Map6(v6(2), true); err != nil || b != a {
+		t.Fatalf("freed address not reused: %s %v", b, err)
+	}
+
+	// With other free addresses the quarantined one is skipped too.
+	w, _ := newPool(t, "192.168.255.0/29", 2*time.Hour) // 5 addresses
+	qa, _ := w.Map6(v6(1), true)
+	w.Release([]netip.Addr{v6(1)}, false)
+	for i := 2; i <= 5; i++ {
+		if got, err := w.Map6(v6(i), true); err != nil || got == qa {
+			t.Fatalf("client %d got %s %v while %s is quarantined", i, got, err, qa)
+		}
+	}
+	if got, err := w.Map6(v6(6), true); err == nil {
+		t.Fatalf("got the quarantined address %s", got)
+	}
+	// Free another address: the search wraps around past the quarantined
+	// one and takes it.
+	other := w.Release([]netip.Addr{v6(2)}, false)
+	w.Free(other)
+	if got, err := w.Map6(v6(7), true); err != nil || got != other[0] {
+		t.Fatalf("got %s %v, want the freed %s and not the quarantined %s", got, err, other[0], qa)
+	}
+
+	// Without Free the address comes back after ReuseAfter.
+	r, rc := newPool(t, "192.168.255.0/30", 2*time.Hour)
+	b, _ := r.Map6(v6(3), true)
+	r.Release(nil, false)
+	r.Revoke(func(netip.Addr) bool { return false })
+	if got := r.Release(nil, true); len(got) != 1 || got[0] != b {
+		t.Fatalf("Release(revoked) = %v", got)
+	}
+	rc.t = rc.t.Add(2*time.Hour + time.Second)
+	if c, err := r.Map6(v6(4), true); err != nil || c != b {
+		t.Fatalf("quarantine did not expire: %s %v", c, err)
 	}
 }
 

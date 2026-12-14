@@ -87,6 +87,8 @@ func TestInvalid(t *testing.T) {
 		"nft_table = filter",
 		"nft_table = 64gw",
 		"new_sources_per_mac = -1",
+		"max_mappings_per_64 = -5",
+		"max_mappings_per_64 = lots",
 		"pool4 = 10.0.0.0/16\npool4 = 10.1.0.0/16",
 		"no equals sign",
 		"allow_private_ipv4 = yes", // with the Well-Known Prefix
