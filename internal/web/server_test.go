@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/polyahub/gate64/internal/auth"
+	"github.com/polyahub/gate64/internal/i18n"
 	"github.com/polyahub/gate64/internal/store"
 )
 
@@ -131,6 +132,7 @@ type client struct {
 	remote string
 	cookie string
 	csrf   string
+	lang   string // Accept-Language
 }
 
 func (e *testEnv) client() *client { return &client{env: e, remote: "192.0.2.10:40000"} }
@@ -160,6 +162,9 @@ func (c *client) do(method, path string, body any) *httptest.ResponseRecorder {
 	}
 	if c.csrf != "" {
 		req.Header.Set("X-CSRF-Token", c.csrf)
+	}
+	if c.lang != "" {
+		req.Header.Set("Accept-Language", c.lang)
 	}
 	w := httptest.NewRecorder()
 	c.env.srv.ServeHTTP(w, req)
@@ -505,7 +510,7 @@ func TestImport(t *testing.T) {
 		Details []string `json:"details"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &bad)
-	if len(bad.Details) != 2 || !strings.Contains(bad.Details[0], "第 2 行") || !strings.Contains(bad.Details[1], "第 3 行") {
+	if len(bad.Details) != 2 || !strings.HasPrefix(bad.Details[0], "line 2: ") || !strings.HasPrefix(bad.Details[1], "line 3: ") {
 		t.Errorf("import errors: %q", bad.Details)
 	}
 	expect(t, c.do("GET", "/api/whitelist", nil), http.StatusOK, "list")
@@ -562,7 +567,7 @@ func TestParseImport(t *testing.T) {
 		"2001:db8::/129",
 		"ff:ff:ff:ff:ff:ff",
 	} {
-		if _, errs := ParseImport(bad); len(errs) != 1 || !strings.HasPrefix(errs[0], "第 1 行：") {
+		if _, errs := ParseImport(bad); len(errs) != 1 || !strings.HasPrefix(errs[0].EN, "line 1: ") || !strings.HasPrefix(errs[0].ZH, "第 1 行：") {
 			t.Errorf("%q: errors %q", bad, errs)
 		}
 	}
@@ -588,6 +593,98 @@ func TestReadOnlyEndpoints(t *testing.T) {
 		expect(t, w, http.StatusOK, path)
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("%s: %s lacks %s", path, w.Body, want)
+		}
+	}
+}
+
+// troubledBackend has a missing firewall table, and cannot delete the
+// connections of released mappings.
+type troubledBackend struct{ fakeBackend }
+
+func (b troubledBackend) Status() Status {
+	s := b.fakeBackend.Status()
+	s.Firewall = FWInfo{Msg: i18n.T("the table is missing", "表缺失")}
+	s.Firewall.Error = s.Firewall.Msg.EN
+	return s
+}
+
+func (troubledBackend) ReleaseMappings([]netip.Addr, bool) ReleaseResult {
+	m := i18n.T("connections kept", "连接未清除")
+	return ReleaseResult{Released: 2, Warning: m.EN, WarningMsg: m}
+}
+
+// Messages come in the language the request asks for, English by default.
+func TestLanguages(t *testing.T) {
+	e := newEnv(t)
+	en := e.client()
+	zh := e.client()
+	zh.remote = "192.0.2.11:40000"
+	zh.lang = "zh-CN,zh;q=0.9,en;q=0.8"
+	check := func(w *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		if got := errorOf(w); got != want {
+			t.Errorf("error %q, want %q", got, want)
+		}
+	}
+	check(en.login("wrong"), "wrong user name or password")
+	check(zh.login("wrong"), "用户名或密码错误")
+	check(en.do("GET", "/api/nothing", nil), "no such API")
+	check(zh.do("GET", "/api/nothing", nil), "接口不存在")
+	check(en.do("GET", "/api/status", nil), "not signed in, or the session has expired")
+	check(zh.do("GET", "/api/status", nil), "未登录或会话已过期")
+	for _, lang := range []string{"", "zh-CN"} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Host = "rebind.example"
+		req.Header.Set("Accept-Language", lang)
+		w := httptest.NewRecorder()
+		e.srv.ServeHTTP(w, req)
+		want := "this host name is not accepted: use an IP address, or add the name to the setting admin_hostnames"
+		if lang != "" {
+			want = "不接受这个主机名：请用 IP 地址访问，或者把它加入配置项 admin_hostnames"
+		}
+		check(w, want)
+	}
+
+	for _, c := range []*client{en, zh} {
+		expect(t, c.login(testPassword), http.StatusOK, "login")
+	}
+	check(en.do("POST", "/api/whitelist", map[string]string{"ipv6": "bad"}), "invalid IPv6 address or prefix: bad")
+	check(zh.do("POST", "/api/whitelist", map[string]string{"ipv6": "bad"}), "无效的 IPv6 地址或前缀：bad")
+	short := map[string]string{"current_password": testPassword, "new_password": "short"}
+	check(en.do("POST", "/api/password", short), "the password needs at least 8 characters")
+	check(zh.do("POST", "/api/password", short), "密码至少需要 8 个字符")
+	w := zh.do("POST", "/api/whitelist/import", map[string]string{"text": "nonsense"})
+	var imp struct {
+		Error   string   `json:"error"`
+		Details []string `json:"details"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &imp)
+	if imp.Error != "导入内容有误，未导入任何规则" || len(imp.Details) != 1 || imp.Details[0] != "第 1 行：无效的 IPv6 地址或前缀：nonsense" {
+		t.Errorf("import errors in Chinese: %+v", imp)
+	}
+
+	// The audit log keeps both languages; the UI shows the one it uses.
+	expect(t, en.do("POST", "/api/whitelist", map[string]string{"ipv6": "2001:db8::5", "note": "n"}), http.StatusCreated, "add")
+	var audit struct {
+		Audit []store.AuditEntry `json:"audit"`
+	}
+	_ = json.Unmarshal(en.do("GET", "/api/audit", nil).Body.Bytes(), &audit)
+	if a := audit.Audit[0]; a.Action != "whitelist.add" || a.Detail != "IPv6 2001:db8::5 (n)" || a.DetailZH != "IPv6 2001:db8::5（n）" {
+		t.Errorf("audit entry: %+v", a)
+	}
+
+	// Texts from the gateway.
+	e.srv.opt.Backend = troubledBackend{fakeBackend{e.srv.opt.Store}}
+	for c, want := range map[*client][2]string{en: {"the table is missing", "connections kept"}, zh: {"表缺失", "连接未清除"}} {
+		var st Status
+		_ = json.Unmarshal(c.do("GET", "/api/status", nil).Body.Bytes(), &st)
+		if st.Firewall.OK || st.Firewall.Error != want[0] {
+			t.Errorf("firewall: %+v, want %q", st.Firewall, want[0])
+		}
+		var res ReleaseResult
+		_ = json.Unmarshal(c.do("POST", "/api/mappings/release-revoked", nil).Body.Bytes(), &res)
+		if res.Warning != want[1] {
+			t.Errorf("release warning %q, want %q", res.Warning, want[1])
 		}
 	}
 }

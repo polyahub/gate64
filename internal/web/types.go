@@ -6,6 +6,8 @@ package web
 import (
 	"net/netip"
 	"time"
+
+	"github.com/polyahub/gate64/internal/i18n"
 )
 
 // Backend gives the admin server access to the running gateway.
@@ -25,6 +27,9 @@ type ReleaseResult struct {
 	// the addresses then stay reserved until they have been idle long
 	// enough.
 	Warning string `json:"warning,omitempty"`
+	// WarningMsg is the warning in both languages; the server answers with
+	// it in the language of the request.
+	WarningMsg i18n.Text `json:"-"`
 }
 
 // Status is the dashboard snapshot.
@@ -103,6 +108,10 @@ type ACLInfo struct {
 type FWInfo struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// Msg, when set, is Error in both languages; the server answers with
+	// it in the language of the request. Errors of the nft command have
+	// none.
+	Msg i18n.Text `json:"-"`
 }
 
 // DNS64Info reports DNS64 counters.

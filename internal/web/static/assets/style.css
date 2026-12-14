@@ -149,8 +149,9 @@ label input, label textarea, label select { margin-top: 4px; }
 /* ---------- login ---------- */
 
 .login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
-.login-card { width: 100%; max-width: 400px; }
-.login-card h1 { margin-bottom: 2px; }
+.login-card { width: 100%; max-width: 400px; position: relative; }
+.login-card h1 { margin-bottom: 2px; padding-right: 72px; }
+.login-card .lang-switch { position: absolute; top: 14px; right: 14px; }
 .login-card .muted { margin: 0 0 20px; }
 
 .brand-mark { font-weight: 700; letter-spacing: .3px; color: var(--accent); }
@@ -246,6 +247,8 @@ footer { max-width: 1200px; margin: 0 auto; padding: 16px 24px 28px; color: var(
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 th { color: var(--muted); font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+/* English headers are longer: they may take two lines rather than widen the table. */
+html:lang(en) th { white-space: normal; }
 tbody tr:hover { background: var(--bg); }
 tbody tr.disabled td { color: var(--muted); }
 td.actions { white-space: nowrap; text-align: right; }
