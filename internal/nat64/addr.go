@@ -47,10 +47,8 @@ func ValidatePrefix(p netip.Prefix) error {
 	if p != p.Masked() {
 		return fmt.Errorf("NAT64 prefix %s has host bits set (use %s)", p, p.Masked())
 	}
-	if p.Bits() < 96 {
-		if b := p.Addr().As16(); b[8] != 0 {
-			return fmt.Errorf("NAT64 prefix %s: bits 64-71 must be zero (RFC 6052)", p)
-		}
+	if b := p.Addr().As16(); b[8] != 0 {
+		return fmt.Errorf("NAT64 prefix %s: bits 64-71 must be zero (RFC 6052)", p)
 	}
 	return nil
 }
@@ -69,13 +67,23 @@ func Embed(p netip.Prefix, a netip.Addr) netip.Addr {
 }
 
 // Extract returns the IPv4 address embedded in a, which must lie inside the
-// NAT64 prefix p (RFC 6052 section 2.3).
+// NAT64 prefix p (RFC 6052 section 2.3). Bits 64-71 and the suffix after
+// the IPv4 address must be zero: otherwise replies, which come from the
+// canonical address Embed returns, would not match the client's flow.
 func Extract(p netip.Prefix, a netip.Addr) (netip.Addr, bool) {
 	if !p.Contains(a) {
 		return netip.Addr{}, false
 	}
 	pos, _ := v4pos(p.Bits())
 	b := a.As16()
+	if b[8] != 0 {
+		return netip.Addr{}, false
+	}
+	for _, x := range b[pos[3]+1:] {
+		if x != 0 {
+			return netip.Addr{}, false
+		}
+	}
 	return netip.AddrFrom4([4]byte{b[pos[0]], b[pos[1]], b[pos[2]], b[pos[3]]}), true
 }
 

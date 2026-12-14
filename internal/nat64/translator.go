@@ -20,6 +20,7 @@ import (
 const (
 	protoHopByHop = 0
 	protoICMP     = 1
+	protoIGMP     = 2
 	protoTCP      = 6
 	protoUDP      = 17
 	protoRouting  = 43
@@ -360,7 +361,9 @@ loop:
 	for {
 		switch nh {
 		case protoHopByHop, protoDstOpts, protoRouting:
-			if off+8 > end {
+			if h.hasFrag || off+8 > end {
+				// Only the upper-layer header may follow the Fragment
+				// header (RFC 7915 section 5.1.1).
 				return h, false
 			}
 			l := (int(p[off+1]) + 1) * 8
@@ -430,13 +433,22 @@ func (t *Translator) from6(p []byte, emit func([]byte)) {
 	}
 	payload := p[h.l4off:]
 	first := h.fragOff == 0
-	if h.proto == protoICMPv6 && first && len(payload) > 0 && payload[0] < 128 {
+	isError := h.proto == protoICMPv6 && first && len(payload) > 0 && payload[0] < 128
+	if h.segLeftOff != 0 {
+		t.stats.drop(DropUnsupported)
+		if !isError { // never an error about an error
+			t.icmp6Error(p, 4, 0, uint32(h.segLeftOff), emit)
+		}
+		return
+	}
+	if isError {
 		t.icmpErr6to4(p, &h, dst4, emit)
 		return
 	}
-	if h.segLeftOff != 0 {
+	if h.proto == protoICMP {
+		// ICMPv4 inside IPv6 has no meaning; translated, it would let a
+		// client send raw ICMPv4 from its pool address.
 		t.stats.drop(DropUnsupported)
-		t.icmp6Error(p, 4, 0, uint32(h.segLeftOff), emit)
 		return
 	}
 	if !t.DestinationAllowed(dst4) {
@@ -634,6 +646,11 @@ func (t *Translator) icmpErr6to4(p []byte, h *ip6Info, dst4 netip.Addr, emit fun
 		}
 	default:
 		t.stats.drop(DropUnsupported)
+		return
+	}
+	if ih, ok := parse6(icmp[8:], true); ok && ih.proto == protoICMPv6 && ih.fragOff == 0 &&
+		8+ih.l4off < len(icmp) && icmp[8+ih.l4off] < 128 {
+		t.stats.drop(DropUnsupported) // an error about an error (RFC 7915 section 5.2)
 		return
 	}
 	out := t.out[:maxICMP4Error]
@@ -850,6 +867,18 @@ func (t *Translator) from4(p []byte, emit func([]byte)) {
 	isFrag := mf || fragOff != 0
 	proto := p[9]
 	payload := p[ihl:]
+	if int(fragOff)*8+len(payload) > 0xffff {
+		t.stats.drop(DropMalformed) // the fragment would end beyond 64 KiB
+		return
+	}
+	switch proto {
+	case protoHopByHop, protoIGMP, protoRouting, protoFragment, protoICMPv6, protoDstOpts,
+		135, 139, 140, 253, 254:
+		// IPv6 extension header numbers (and IGMP, ICMPv6) would make the
+		// receiver parse the payload as something it is not.
+		t.stats.drop(DropUnsupported)
+		return
+	}
 	if proto == protoICMP && fragOff == 0 && len(payload) > 0 && isICMP4Error(payload[0]) {
 		t.icmpErr4to6(p, ihl, dst6, emit)
 		return
@@ -895,12 +924,19 @@ func (t *Translator) from4(p []byte, emit func([]byte)) {
 			c := binary.BigEndian.Uint16(payload[6:])
 			if c == 0 {
 				// IPv4 allows UDP without checksum, IPv6 does not. The
-				// checksum can only be computed over a whole datagram.
+				// checksum can only be computed over a whole datagram,
+				// and covers the UDP length (trailing bytes are not part
+				// of the datagram).
 				if isFrag {
 					t.stats.drop(DropFragment)
 					return
 				}
-				c = checksum(payload, pseudo6(src6, dst6, len(payload), protoUDP))
+				ulen := int(binary.BigEndian.Uint16(payload[4:]))
+				if ulen < 8 || ulen > len(payload) {
+					t.stats.drop(DropMalformed)
+					return
+				}
+				c = checksum(payload[:ulen], pseudo6(src6, dst6, ulen, protoUDP))
 			} else {
 				c = adjust(c, sumAddr(src4)+sumAddr(dst4), sumAddr(src6)+sumAddr(dst6))
 			}
@@ -1010,6 +1046,12 @@ func (t *Translator) icmpErr4to6(p []byte, ihl int, dst6 netip.Addr, emit func([
 	if len(icmp) < 8 {
 		t.stats.drop(DropMalformed)
 		return
+	}
+	if in := icmp[8:]; len(in) >= 20 && in[9] == protoICMP && binary.BigEndian.Uint16(in[6:8])&0x1fff == 0 {
+		if ihl2 := int(in[0]&0x0f) * 4; ihl2 >= 20 && ihl2 < len(in) && isICMP4Error(in[ihl2]) {
+			t.stats.drop(DropUnsupported) // an error about an error (RFC 7915 section 4.2)
+			return
+		}
 	}
 	if checksum(icmp, 0) != 0 {
 		t.stats.drop(DropChecksum)
