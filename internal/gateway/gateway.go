@@ -391,6 +391,7 @@ func (g *Gateway) startAdmin(errc chan<- error) (*http.Server, error) {
 		Backend:             g,
 		Logger:              g.log,
 		InitialPasswordFile: filepath.Join(g.cfg.StateDir, InitialPasswordFile),
+		Hostnames:           g.cfg.AdminHostnames,
 	})
 	srv := &http.Server{
 		Handler:           h,

@@ -55,6 +55,10 @@ type Options struct {
 	// InitialPasswordFile holds the generated first password; it is deleted
 	// when the password is changed.
 	InitialPasswordFile string
+	// Hostnames are the names, besides IP addresses and localhost, that a
+	// request may give in its Host header. Others are refused, so that a
+	// web page cannot reach the backend through DNS rebinding.
+	Hostnames []string
 }
 
 type session struct {
@@ -80,7 +84,8 @@ type Server struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
-	fails    map[string][]time.Time
+	fails    map[string][]time.Time // failed logins per client key
+	checking map[string]bool        // client keys with a password check in progress
 }
 
 // New returns an admin server.
@@ -93,6 +98,7 @@ func New(opt Options) *Server {
 		verify:   make(chan struct{}, 2),
 		sessions: map[string]*session{},
 		fails:    map[string][]time.Time{},
+		checking: map[string]bool{},
 	}
 	if s.log == nil {
 		s.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -143,7 +149,53 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		h.Set("Cache-Control", "no-store")
 	}
+	if !s.hostAllowed(r.Host) {
+		writeError(w, http.StatusMisdirectedRequest, "不接受这个主机名：请用 IP 地址访问，或者把它加入配置项 admin_hostnames")
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// hostAllowed reports whether a request may name host in its Host header:
+// an IP address, localhost, or one of the configured names.
+func (s *Server) hostAllowed(host string) bool {
+	if host == "" {
+		return true // HTTP/1.0
+	}
+	h := host
+	if hh, _, err := net.SplitHostPort(host); err == nil {
+		h = hh
+	}
+	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	h = strings.TrimSuffix(h, ".")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	for _, n := range s.opt.Hostnames {
+		if strings.EqualFold(strings.TrimSuffix(n, "."), h) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientKey groups clients for the login limits: IPv6 clients by /64 (one
+// host usually has a whole /64 to choose addresses from), IPv4 clients by
+// address.
+func clientKey(r *http.Request) string {
+	ip := remoteIP(r)
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	if a = a.Unmap().WithZone(""); a.Is6() {
+		p, _ := a.Prefix(64)
+		return p.String()
+	}
+	return a.String()
 }
 
 // ---------------------------------------------------------------------
@@ -253,17 +305,21 @@ func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *session)) ht
 	}
 }
 
-func (s *Server) loginBlocked(ip string) time.Duration {
+func (s *Server) loginBlocked(key string) time.Duration {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var recent []time.Time
-	for _, t := range s.fails[ip] {
+	for _, t := range s.fails[key] {
 		if now.Sub(t) < loginWindow {
 			recent = append(recent, t)
 		}
 	}
-	s.fails[ip] = recent
+	if len(recent) == 0 {
+		delete(s.fails, key) // only clients with recent failures take memory
+		return 0
+	}
+	s.fails[key] = recent
 	if len(recent) >= loginMaxFails {
 		return loginWindow - now.Sub(recent[0])
 	}
@@ -275,7 +331,22 @@ func (s *Server) loginBlocked(ip string) time.Duration {
 // (rate limit, overload or client gone); the response has then been written
 // unless the client is gone.
 func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, user, pw string) (ok, refused bool) {
-	ip := remoteIP(r)
+	key := clientKey(r)
+	// One check at a time per client: parallel attempts from one network
+	// could otherwise hold every slot.
+	s.mu.Lock()
+	if s.checking[key] {
+		s.mu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "上一次登录还在校验，请稍后再试")
+		return false, true
+	}
+	s.checking[key] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.checking, key)
+		s.mu.Unlock()
+	}()
 	select {
 	case s.verify <- struct{}{}:
 		defer func() { <-s.verify }()
@@ -287,22 +358,22 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, user, pw 
 	}
 	// Checked again after waiting, so parallel attempts cannot exceed the
 	// limit.
-	if wait := s.loginBlocked(ip); wait > 0 {
+	if wait := s.loginBlocked(key); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "失败次数过多，请稍后再试")
 		return false, true
 	}
 	if !s.opt.Admin.Verify(user, pw) {
-		s.loginFailed(ip)
+		s.loginFailed(key)
 		return false, false
 	}
 	return true, false
 }
 
-func (s *Server) loginFailed(ip string) {
+func (s *Server) loginFailed(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fails[ip] = append(s.fails[ip], s.now())
+	s.fails[key] = append(s.fails[key], s.now())
 	if len(s.fails) > 10000 { // bound memory under address-spraying attacks
 		for k := range s.fails {
 			delete(s.fails, k)
@@ -363,7 +434,7 @@ func (s *Server) sessionInfo(sess *session) map[string]any {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := remoteIP(r)
-	if wait := s.loginBlocked(ip); wait > 0 {
+	if wait := s.loginBlocked(clientKey(r)); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
 		return

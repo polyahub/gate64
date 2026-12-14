@@ -120,7 +120,8 @@ func newEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	e := &testEnv{t: t, dir: dir, initial: initial, clock: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
-	e.srv = New(Options{Store: st, Admin: admin, Backend: fakeBackend{st}, InitialPasswordFile: initial})
+	// httptest requests name example.com in their Host header.
+	e.srv = New(Options{Store: st, Admin: admin, Backend: fakeBackend{st}, InitialPasswordFile: initial, Hostnames: []string{"example.com"}})
 	e.srv.now = func() time.Time { return e.clock }
 	return e
 }
@@ -350,6 +351,70 @@ func TestLoginAndCSRF(t *testing.T) {
 
 	expect(t, c.do("POST", "/api/logout", map[string]any{}), http.StatusOK, "logout")
 	expect(t, c.do("GET", "/api/whitelist", nil), http.StatusUnauthorized, "after logout")
+}
+
+// Pages using DNS rebinding name their own host in the Host header.
+func TestHostHeader(t *testing.T) {
+	e := newEnv(t)
+	for host, want := range map[string]int{
+		"example.com":        http.StatusOK,
+		"EXAMPLE.com.":       http.StatusOK,
+		"127.0.0.1:8064":     http.StatusOK,
+		"[::1]:8064":         http.StatusOK,
+		"[2001:db8::1]":      http.StatusOK,
+		"localhost:8064":     http.StatusOK,
+		"":                   http.StatusOK,
+		"evil.example:8064":  http.StatusMisdirectedRequest,
+		"rebind.example.com": http.StatusMisdirectedRequest,
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Host = host
+		w := httptest.NewRecorder()
+		e.srv.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("Host %q: status %d, want %d", host, w.Code, want)
+		}
+	}
+}
+
+// IPv6 clients are limited per /64, and only clients with failures take
+// memory.
+func TestLoginLimitPer64(t *testing.T) {
+	e := newEnv(t)
+	for i := 1; i <= loginMaxFails; i++ {
+		c := e.client()
+		c.remote = fmt.Sprintf("[2001:db8:1::%x]:4000", i)
+		expect(t, c.login("wrong"), http.StatusUnauthorized, "failed login")
+	}
+	c := e.client()
+	c.remote = "[2001:db8:1::99]:4000"
+	expect(t, c.login(testPassword), http.StatusTooManyRequests, "another address of the same /64")
+	other := e.client()
+	other.remote = "[2001:db8:2::1]:4000"
+	expect(t, other.login(testPassword), http.StatusOK, "another /64")
+
+	for i := range 1000 {
+		e.srv.loginBlocked(fmt.Sprintf("198.51.100.%d", i%250))
+	}
+	e.srv.mu.Lock()
+	n := len(e.srv.fails)
+	e.srv.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d clients kept in the failure table, want only the /64 with failures", n)
+	}
+}
+
+func TestOneCheckPerClient(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	e.srv.mu.Lock()
+	e.srv.checking["192.0.2.10"] = true // a check of this client in progress
+	e.srv.mu.Unlock()
+	expect(t, c.login(testPassword), http.StatusTooManyRequests, "second check of one client")
+	e.srv.mu.Lock()
+	delete(e.srv.checking, "192.0.2.10")
+	e.srv.mu.Unlock()
+	expect(t, c.login(testPassword), http.StatusOK, "login after the check ended")
 }
 
 func TestLoginRateLimit(t *testing.T) {

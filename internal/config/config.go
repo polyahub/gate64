@@ -55,7 +55,10 @@ type Config struct {
 	AdminListen  string
 	AdminTLSCert string
 	AdminTLSKey  string
-	StateDir     string
+	// AdminHostnames may appear in the Host header of admin requests,
+	// besides IP addresses and localhost.
+	AdminHostnames []string
+	StateDir       string
 
 	// DNS64
 	DNS64Listen   []string
@@ -204,6 +207,13 @@ func (c *Config) set(k, v string) error {
 		c.AdminTLSCert = v
 	case "admin_tls_key":
 		c.AdminTLSKey = v
+	case "admin_hostnames":
+		c.AdminHostnames = splitList(v)
+		for _, h := range c.AdminHostnames {
+			if !validHostname(h) {
+				return fmt.Errorf("%q is not a host name", h)
+			}
+		}
 	case "state_dir":
 		c.StateDir = v
 	case "dns64_listen":
@@ -222,6 +232,26 @@ func (c *Config) set(k, v string) error {
 		return errors.New("unknown option")
 	}
 	return err
+}
+
+// validHostname reports whether h is a DNS host name (letters, digits and
+// hyphens in dot-separated labels).
+func validHostname(h string) bool {
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(h, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for _, c := range l {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // parsePrefixes parses a list of prefixes; a bare address stands for a

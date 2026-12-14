@@ -80,6 +80,8 @@ func TestInvalid(t *testing.T) {
 		"state_dir = relative",
 		"dns64_listen = 0.0.0.0:53",
 		"dns64_listen = [::]:53",
+		"admin_hostnames = gw.example, bad_name",
+		"admin_hostnames = *.example",
 		"dns64_listen = :53",
 		"dns64_exclude = 10.0.0.0/8",
 		"dns64_exclude = 2001:db8::/129",
