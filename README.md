@@ -11,6 +11,7 @@ gate64 是一个运行在 Linux 上的 NAT64 网关，让只有 IPv6 地址的�
 
 - **NAT64 转换**：按 RFC 7915 转换 IPv6 与 IPv4 的包头和 ICMP 报文，支持 TCP、UDP、ping、ICMP 差错报文、路径 MTU 发现和分片包。地址格式遵循 RFC 6052，默认前缀是 `64:ff9b::/96`，也可以使用自己的 /32～/96 前缀。
 - **地址共享**：每个 IPv6 客户端地址从地址池分得一个 IPv4 地址，内核 nftables 再把它伪装成网关的出口地址，所有虚拟机共用网关的 IPv4 地址。
+- **地址池保护**：每个 MAC 新增源地址的速度、每个 /64 网段占用的池地址数都有上限，从没收到回包的映射闲置 15 分钟即可回收，管理后台可以手动释放映射。一台不断更换源地址的虚拟机占不满地址池。
 - **白名单**：支持 IPv6 地址或前缀、MAC 地址、IPv6+MAC 绑定三种规则。规则在内核防火墙中执行；删除规则后，相应虚拟机已建立的连接会立即中断。
 - **管理后台**：概览与统计、白名单管理（添加、批量导入、编辑、启用/停用、搜索）、被拒绝的客户端（一键放行）、地址映射、操作日志、修改密码。
 - **DNS64**（可选）：为只有 IPv4 地址的域名合成 AAAA 记录，虚拟机上的程序不需要任何修改。
@@ -24,13 +25,13 @@ gate64 是一个运行在 Linux 上的 NAT64 网关，让只有 IPv6 地址的�
 3. gate64 从 TUN 读出 IPv6 包并转换成 IPv4 包：目的地址取嵌入的 IPv4 地址，源地址换成这个客户端在地址池（默认 `198.18.0.0/16`）中的地址。
 4. 内核转发转换后的包，在出口处把源地址伪装成网关的 IPv4 地址。回程的包由内核连接跟踪还原后送回 TUN，gate64 再把它转换成 IPv6 包发回虚拟机。
 
-gate64 只管理自己的 nftables 表（`inet gate64`），不会清空或修改其他防火墙规则；停止时会删除这张表和 TUN 设备。
+gate64 只管理自己的 nftables 表（`inet gate64`），不会清空或修改其他防火墙规则；停止时会删除这张表和 TUN 设备。如果已经存在一张同名、但不是 gate64 创建的表，gate64 会拒绝启动，不会动它。
 
 ## 系统要求
 
-- Linux 5.6 或更高版本（支持 TUN），nftables 0.9.4 或更高版本，iproute2。例如 Debian 11+、Ubuntu 22.04+、Rocky Linux / RHEL 9。已在 Ubuntu 24.04 上测试。
+- Linux 5.6 或更高版本（支持 TUN），nftables 0.9.4 或更高版本，iproute2。例如 Debian 11+、Ubuntu 22.04+、Rocky Linux / RHEL 9。已在 Ubuntu 24.04（内核 6.8、nftables 1.0.9）上测试。
 - 以 root 运行，或者具有 `CAP_NET_ADMIN` 能力（DNS64 监听 53 端口还需要 `CAP_NET_BIND_SERVICE`）。
-- 编译需要 Go 1.24 或更高版本。
+- 编译需要 Go 1.27.5 或更高版本。go.mod 指定了这个版本的工具链：用较旧的 Go（1.21 以上）编译时会自动下载它，需要能访问 proxy.golang.org；如果系统的 Go 默认设置了 `GOTOOLCHAIN=local`（部分发行版如此），请用 `GOTOOLCHAIN=auto make build`。
 
 ## 安装
 
@@ -148,9 +149,11 @@ dig +short AAAA ipv4only.arpa
 - 规则之间是「或」的关系：匹配任意一条已启用的规则就放行。
 - 白名单为空、或者规则全部停用时，拒绝所有虚拟机，管理后台会显示提醒。
 - MAC 和绑定规则只对与网关在同一二层网络中的虚拟机有效：经过路由器转发的包，源 MAC 是路由器的 MAC，这时请使用 IPv6 规则。
-- 删除或停用规则后，相应虚拟机已建立的连接会立即中断，它占用的地址池地址也会被回收。
+- 删除或停用规则后，相应虚拟机已建立的连接会立即中断。它占用的池地址先保留下来（内核里可能还有它的连接），闲置期满后回收，也可以在「客户端」页手动释放。
+- MAC 规则和绑定规则放行的虚拟机可以自己选择源 IPv6 地址，而每个源地址都会占用一个池地址：每个 MAC 每小时最多新增 64 个源地址（`new_sources_per_mac`），超出的包被丢弃，并计入「概览」页。
+- 同一个 /64 网段的客户端合计最多占用地址池的一半（`max_mappings_per_64`）。在多个网段共用网关时，可以把它调小。
 - 白名单同样适用于 DNS64：不在白名单中的虚拟机也不能使用网关的 DNS64。
-- 「客户端」页列出最近一小时内被拒绝的虚拟机（网关实际看到的源 IPv6 地址和 MAC 地址），可以一键放行 IPv6、MAC 或二者绑定。
+- 「客户端」页列出最近一小时内被拒绝的虚拟机（网关实际看到的源 IPv6 地址和 MAC 地址），可以一键放行 IPv6、MAC 或二者绑定。经过路由器的虚拟机，显示的是路由器的 MAC：请按 IPv6 地址放行它们，「放行 MAC」会放行这台路由器后面的所有主机。
 - 白名单开关关闭后，任何能把流量路由到网关的主机都可以使用 NAT64，只建议在受信任的网络中临时使用。
 
 批量导入的格式是每行一条规则：一个 IPv6 地址或前缀和/或一个 MAC 地址，`#` 后面是备注。只要有一行出错，就不会导入任何规则。
@@ -184,6 +187,8 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 | `DELETE /api/whitelist/{id}` | 删除规则 |
 | `PUT /api/settings` | 白名单开关：`{"acl_enabled": true}` |
 | `GET /api/status`、`/api/denied`、`/api/mappings`、`/api/audit` | 运行状态、被拒绝的客户端、地址映射、操作日志 |
+| `DELETE /api/mappings/{ipv6}` | 释放一个客户端的地址映射 |
+| `POST /api/mappings/release-revoked` | 释放全部已撤销的地址映射 |
 
 ## 配置项
 
@@ -198,11 +203,13 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 | `ipv6_frag_mtu` | `1280` | 没有设置 DF 的 IPv4 包，转换后按这个大小分片 |
 | `allow_private_ipv4` | `false` | 允许访问私有 IPv4 地址；需要同时把 `prefix` 改成自己的前缀 |
 | `deny_ipv4` | 空 | 额外禁止访问的 IPv4 地址或网段 |
-| `mapping_reuse_after` | `121h` | 客户端地址不活动多久后，它的池地址可以分配给其他客户端 |
+| `mapping_reuse_after` | `121h` | 客户端地址不活动多久后，它的池地址可以分配给其他客户端；从没收到回包的只需 15 分钟 |
+| `max_mappings_per_64` | `auto` | 同一个 /64 网段合计最多占用的池地址数；`auto` 为地址池容量的一半，`0` 为不限制 |
+| `new_sources_per_mac` | `64` | MAC 规则和绑定规则放行的客户端，每个 MAC 每小时最多新增的源地址数；`0` 为不限制 |
 | `icmp_rate` | `100` | 每秒最多生成多少个 ICMP 差错报文 |
 | `wan_interface` | 空 | 只对从这个网卡出去的流量做地址伪装；为空时对除 TUN 以外的所有网卡生效 |
 | `mss_clamp` | `true` | 把经过 TUN 的 TCP 连接的 MSS 限制在路由 MTU 以内 |
-| `nft_table` | `gate64` | gate64 使用的 nftables 表名（inet 族） |
+| `nft_table` | `gate64` | gate64 使用的 nftables 表名（inet 族）；不能用 `filter`、`nat` 等其他软件常用的名字 |
 | `admin_listen` | `127.0.0.1:8064` | 管理后台监听地址；为空则不启动管理后台 |
 | `admin_tls_cert`、`admin_tls_key` | 空 | 管理后台的 HTTPS 证书和私钥 |
 | `state_dir` | `/var/lib/gate64` | 状态目录 |
@@ -218,20 +225,23 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 - 修改管理员密码：`sudo gate64 passwd`（加 `-user 名称` 可同时修改用户名）。修改后所有已登录的会话都会失效。
 - `sudo systemctl reload gate64`（向进程发送 SIGHUP）会立即重建 nftables 表，但不会重新读取配置文件。gate64 每 15 秒检查一次自己的表，如果被其他程序删除（例如防火墙服务重载时清空了全部规则），会自动重建。
 - gate64 启动时会打开 IPv4 和 IPv6 转发（`net.ipv4.ip_forward`、`net.ipv6.conf.all.forwarding`），停止时不会关闭。
+- 「客户端」页可以释放单个地址映射，或者一次释放全部已撤销的映射。gate64 先删除内核中该地址的连接记录，然后才把地址放回地址池；被释放的客户端的连接可能中断，它下次访问时会分配到新地址。
 - 状态目录 `/var/lib/gate64` 中的文件如下；备份这个目录即可保存全部数据：
 
 | 文件 | 内容 |
 |---|---|
 | `state.json` | 白名单、白名单开关、操作日志 |
 | `admin.json` | 管理员账号和密码哈希 |
-| `mappings.json` | IPv6 → IPv4 地址映射，重启后客户端保持原来的池地址 |
+| `mappings.json` | IPv6 → IPv4 地址映射。重启后客户端保持原来的池地址；正常停止时还会保存各映射的闲置时间，下次启动接着计算（停机时间不算） |
 | `initial-admin-password` | 首次启动生成的初始密码，修改密码后自动删除 |
 
 ## 安全说明
 
 - 管理后台默认只监听本机，推荐通过 SSH 隧道访问。如果要在网络上直接访问，请同时配置 `admin_tls_cert`、`admin_tls_key`，并且只监听管理网段的地址。
 - 密码使用 PBKDF2-HMAC-SHA256（60 万次迭代）加盐保存；同一 IP 在 15 分钟内登录失败 5 次后暂时禁止登录；会话 2 小时无操作或登录 24 小时后过期；修改类请求需要校验 CSRF 令牌；登录和白名单的变更都会记入操作日志。
-- 虚拟机通过网关只能访问外部 IPv4 地址：回环、链路本地、组播和保留地址始终禁止，私有地址默认禁止，也不能访问网关本身的服务；IPv4 一侧不能主动连接虚拟机，只放行回程流量。
+- 虚拟机通过网关只能访问外部 IPv4 地址：回环、链路本地、组播和保留地址始终禁止，私有地址默认禁止，也不能访问网关本身的服务。
+- IPv4 一侧不能主动连接虚拟机，只放行回程流量；从 TUN 以外进来、源地址却在地址池里的包会被丢弃，所以也不能靠伪造虚拟机的池地址来绕过。
+- 「端口不可达」和「协议不可达」只能由连接的目的主机自己报告：一台虚拟机不能伪造这两种报文来干扰其他虚拟机的连接。「包太大」报文中低于 1280（IPv6 的最小 MTU）的值按 1280 处理，不会把网关公网地址的路径 MTU 压得很低。
 - 众所周知前缀 `64:ff9b::/96` 不能用来访问私有 IPv4 地址（RFC 6052 第 3.1 节），所以 `allow_private_ipv4 = true` 必须配合自己的前缀使用。
 
 ## 常见问题
@@ -241,6 +251,10 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 1. 管理后台「概览」页的「白名单拦截」计数在增加，或者「客户端」页出现了这台虚拟机：说明被白名单拒绝了，请添加规则。
 2. 在虚拟机上运行 `ip -6 route get 64:ff9b::223.5.5.5`，确认下一跳是网关。
 3. 在网关上运行 `sudo nft list table inet gate64` 和 `ip -6 route show dev nat64`，确认规则和路由都存在。「概览」页还会列出转换器丢包的原因。
+
+**新的虚拟机访问时收到「地址不可达」**
+
+说明它没有分到池地址。看「概览」页的丢包原因：`IPv4 地址池已满` 表示地址池用完了，可以在「客户端」页释放已撤销的映射，或者把 `pool4` 调大；`该 /64 网段占用的池地址已达上限` 表示这个网段达到了 `max_mappings_per_64`。「概览」页的「白名单拦截」下如果提示有包因 MAC 新增源地址过快被丢弃，说明这台虚拟机超过了 `new_sources_per_mac`。
 
 **网关上同时运行着 Docker**
 
@@ -275,7 +289,7 @@ make check
 make e2e
 ```
 
-端到端测试，需要 root 权限、启用了 IPv6 的内核、nftables 和 python3。它在网络命名空间中搭建「IPv6 虚拟机 → gate64 → 路由器 → IPv4 服务器」的拓扑，进行 44 项检查：白名单的 IPv6、MAC、绑定规则、开关和删除后断流，TCP 与 UDP 双向大数据量传输，ICMP 差错报文与路径 MTU，私有地址和网关本身的访问限制，DNS64，防火墙表被删除后的自动重建，重启后的状态保持等。
+端到端测试，需要 root 权限、启用了 IPv6 的内核、nftables 和 python3。它在网络命名空间中搭建「IPv6 虚拟机 → gate64 → 路由器 → IPv4 服务器」的拓扑，进行 55 项检查：白名单的 IPv6、MAC、绑定规则、开关和删除后断流，TCP 与 UDP 双向大数据量传输，ICMP 差错报文与路径 MTU，私有地址和网关本身的访问限制，伪造池地址的 IPv4 报文，MAC 客户端从 1500 个不同的 /64 发包，释放映射时清除内核的连接记录，DNS64，防火墙表被删除后的自动重建，同名的非 gate64 表，重启后的状态保持等。
 
 ```bash
 go test ./internal/web -run TestDevServer -devserver 127.0.0.1:8099
@@ -292,6 +306,7 @@ go test ./internal/web -run TestDevServer -devserver 127.0.0.1:8099
 | `internal/pool` | IPv6 → IPv4 动态地址池 |
 | `internal/tun`、`internal/netcfg` | TUN 设备；路由和 sysctl |
 | `internal/firewall` | nftables 表和白名单 |
+| `internal/conntrack` | 通过 netlink 删除内核的连接跟踪记录 |
 | `internal/gateway` | 把各部分组装成网关 |
 | `internal/store`、`internal/auth` | 白名单与操作日志的存储；管理员账号 |
 | `internal/web` | 管理后台的 HTTP API 和内嵌的前端页面 |

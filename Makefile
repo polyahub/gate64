@@ -5,6 +5,9 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/polyahub/gate64/internal/version.Version=$(VERSION)
 PREFIX ?= /usr/local
 DESTDIR ?=
+# gofmt of the toolchain that go.mod selects, not whatever is on PATH;
+# evaluated only by check, so that install works where Go is missing
+GOFMT = $(shell go env GOROOT)/bin/gofmt
 
 .PHONY: all build test check e2e install clean
 
@@ -20,7 +23,7 @@ test:
 
 ## check: formatting, vet, unit tests and copyright notices
 check:
-	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
+	@test -z "$$($(GOFMT) -l .)" || { $(GOFMT) -l .; echo "gofmt needed"; exit 1; }
 	go vet ./...
 	go test ./...
 	scripts/copyright.sh check
