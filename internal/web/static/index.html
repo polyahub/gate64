@@ -3,12 +3,14 @@
   Copyright 2026 polyahub
   SPDX-License-Identifier: Apache-2.0
 -->
-<html lang="zh-CN">
+<!-- English is the default; app.js translates the elements with data-i18n
+     attributes from assets/i18n.json before it shows anything. -->
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>gate64 管理后台</title>
+<title>gate64 admin</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 <script src="/assets/app.js" defer></script>
@@ -17,36 +19,35 @@
 
 <div id="login" class="login" hidden>
   <form id="login-form" class="card login-card">
-    <h1><span class="brand-mark">gate64</span> 管理后台</h1>
-    <p class="muted">NAT64 网关 · 让只有 IPv6 地址的虚拟机访问 IPv4</p>
-    <label>用户名
+    <button type="button" class="ghost small lang-switch"></button>
+    <h1><span class="brand-mark">gate64</span> <span data-i18n="login.heading">admin</span></h1>
+    <p class="muted" data-i18n="login.tagline">NAT64 gateway · IPv6-only VMs reach IPv4 through it</p>
+    <label><span data-i18n="login.username">User name</span>
       <input name="username" autocomplete="username" value="admin" required maxlength="64">
     </label>
-    <label>密码
+    <label><span data-i18n="login.password">Password</span>
       <input name="password" type="password" autocomplete="current-password" required maxlength="128">
     </label>
     <p id="login-error" class="form-error" role="alert" hidden></p>
-    <button type="submit" class="primary wide">登录</button>
-    <p class="hint">首次启动时会生成随机初始密码，保存在状态目录下的
-      <code>initial-admin-password</code> 文件中（默认
-      <code>/var/lib/gate64/initial-admin-password</code>）。
-      也可以在网关上运行 <code>gate64 passwd</code> 设置密码。</p>
+    <button type="submit" class="primary wide" data-i18n="login.submit">Sign in</button>
+    <p id="login-hint" class="hint"></p>
   </form>
 </div>
 
 <div id="app" hidden>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark">gate64</span><small>NAT64 网关</small></div>
-    <nav id="nav" aria-label="主导航">
-      <a href="#/dashboard" data-page="dashboard">概览</a>
-      <a href="#/whitelist" data-page="whitelist">白名单</a>
-      <a href="#/clients" data-page="clients">客户端</a>
-      <a href="#/audit" data-page="audit">操作日志</a>
-      <a href="#/account" data-page="account">账号</a>
+    <div class="brand"><span class="brand-mark">gate64</span><small data-i18n="brand.sub">NAT64 gateway</small></div>
+    <nav id="nav" data-i18n-aria-label="nav.aria" aria-label="Main">
+      <a href="#/dashboard" data-page="dashboard" data-i18n="page.dashboard">Overview</a>
+      <a href="#/whitelist" data-page="whitelist" data-i18n="page.whitelist">Whitelist</a>
+      <a href="#/clients" data-page="clients" data-i18n="page.clients">Clients</a>
+      <a href="#/audit" data-page="audit" data-i18n="page.audit">Audit log</a>
+      <a href="#/account" data-page="account" data-i18n="page.account">Account</a>
     </nav>
     <div class="user">
       <span id="user-name"></span>
-      <button id="logout" type="button" class="ghost small">退出</button>
+      <button type="button" class="ghost small lang-switch"></button>
+      <button id="logout" type="button" class="ghost small" data-i18n="btn.logout">Sign out</button>
     </div>
   </header>
   <div id="banners"></div>

@@ -29,6 +29,7 @@ import (
 	"github.com/polyahub/gate64/internal/conntrack"
 	"github.com/polyahub/gate64/internal/dns64"
 	"github.com/polyahub/gate64/internal/firewall"
+	"github.com/polyahub/gate64/internal/i18n"
 	"github.com/polyahub/gate64/internal/nat64"
 	"github.com/polyahub/gate64/internal/netcfg"
 	"github.com/polyahub/gate64/internal/pool"
@@ -150,7 +151,9 @@ func (g *Gateway) ensureAdmin() error {
 	}
 	g.log.Warn("created the admin account; the initial password is stored in "+path, "user", "admin")
 	if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-		fmt.Printf("\n  gate64 管理后台初始账号: admin  初始密码: %s\n  （登录后请立即修改密码）\n\n", pw)
+		account := i18n.T("gate64 admin account: admin  initial password: %s", "gate64 管理后台初始账号: admin  初始密码: %s", pw)
+		change := i18n.T("(change the password after signing in)", "（登录后请立即修改密码）")
+		fmt.Printf("\n  %s\n  %s\n\n  %s\n  %s\n\n", account.EN, change.EN, account.ZH, change.ZH)
 	}
 	return nil
 }
@@ -675,7 +678,9 @@ func (g *Gateway) Status() web.Status {
 	if !g.fwReady.Load() {
 		s.Firewall.OK = false
 		if s.Firewall.Error == "" {
-			s.Firewall.Error = "nftables 表缺失，正在重建；在此期间所有流量都被丢弃"
+			s.Firewall.Msg = i18n.T("the nftables table is missing and being re-created; all traffic is dropped until it is back",
+				"nftables 表缺失，正在重建；在此期间所有流量都被丢弃")
+			s.Firewall.Error = s.Firewall.Msg.EN
 		}
 	}
 	if g.dns != nil {
@@ -727,7 +732,9 @@ func (g *Gateway) ReleaseMappings(ipv6s []netip.Addr, revoked bool) web.ReleaseR
 	if err != nil {
 		g.log.Warn("released address mappings, but could not delete their connections from the kernel: the addresses are reused only after mapping_reuse_after",
 			"count", len(v4s), "err", err)
-		res.Warning = "映射已释放，但未能清除内核中的连接记录：这些地址要闲置满 mapping_reuse_after 后才会分配给其他客户端。"
+		res.WarningMsg = i18n.T("the mappings were released, but their connections could not be deleted from the kernel: these addresses go to other clients only after they have been idle for mapping_reuse_after",
+			"映射已释放，但未能清除内核中的连接记录：这些地址要闲置满 mapping_reuse_after 后才会分配给其他客户端。")
+		res.Warning = res.WarningMsg.EN
 		return res
 	}
 	g.log.Info("released address mappings", "count", len(v4s), "connections", n)

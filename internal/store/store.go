@@ -24,6 +24,7 @@ import (
 
 	"github.com/polyahub/gate64/internal/firewall"
 	"github.com/polyahub/gate64/internal/fsutil"
+	"github.com/polyahub/gate64/internal/i18n"
 )
 
 const (
@@ -98,6 +99,9 @@ type AuditEntry struct {
 	Remote string    `json:"remote"`
 	Action string    `json:"action"`
 	Detail string    `json:"detail"`
+	// DetailZH is the detail in Chinese, when it differs. Entries written
+	// before there were two languages have Chinese in Detail.
+	DetailZH string `json:"detail_zh,omitempty"`
 }
 
 // Actor identifies who performs a change.
@@ -115,16 +119,17 @@ type state struct {
 
 // ValidationError is returned for invalid administrator input; its message
 // is meant to be shown to the administrator.
-type ValidationError struct{ Msg string }
+type ValidationError struct{ Msg i18n.Text }
 
-func (e *ValidationError) Error() string { return e.Msg }
+func (e *ValidationError) Error() string { return e.Msg.EN }
 
-func invalid(format string, args ...any) error {
-	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
+// invalid returns a ValidationError of an English and a Chinese format.
+func invalid(en, zh string, args ...any) error {
+	return &ValidationError{Msg: i18n.T(en, zh, args...)}
 }
 
 // ErrNotFound is returned for unknown entry IDs.
-var ErrNotFound = errors.New("规则不存在")
+var ErrNotFound = i18n.Errorf("no such rule", "规则不存在")
 
 // Store holds the whitelist.
 type Store struct {
@@ -238,21 +243,21 @@ func normalize(in Input) (Input, error) {
 	out := Input{Enabled: in.Enabled}
 	if v := strings.TrimSpace(in.IPv6); v != "" {
 		if strings.Contains(v, "%") {
-			return out, invalid("IPv6 地址不能包含接口区域（%%）：%s", v)
+			return out, invalid("an IPv6 address cannot have a zone (%%): %s", "IPv6 地址不能包含接口区域（%%）：%s", v)
 		}
 		p := parsePrefix(v)
 		if !p.IsValid() {
-			return out, invalid("无效的 IPv6 地址或前缀：%s", v)
+			return out, invalid("invalid IPv6 address or prefix: %s", "无效的 IPv6 地址或前缀：%s", v)
 		}
 		if !p.Addr().Is6() || p.Addr().Is4In6() {
-			return out, invalid("不是 IPv6 地址：%s", v)
+			return out, invalid("not an IPv6 address: %s", "不是 IPv6 地址：%s", v)
 		}
 		p = p.Masked()
 		if p.Bits() >= 10 && linkLocal6.Contains(p.Addr()) {
-			return out, invalid("链路本地地址（fe80::/10）无法使用 NAT64：%s", v)
+			return out, invalid("link-local addresses (fe80::/10) cannot use NAT64: %s", "链路本地地址（fe80::/10）无法使用 NAT64：%s", v)
 		}
 		if p.Bits() >= 8 && multicast6.Contains(p.Addr()) {
-			return out, invalid("组播地址不能作为客户端：%s", v)
+			return out, invalid("a multicast address cannot be a client: %s", "组播地址不能作为客户端：%s", v)
 		}
 		if p.Bits() == 128 {
 			out.IPv6 = p.Addr().String()
@@ -263,18 +268,18 @@ func normalize(in Input) (Input, error) {
 	if v := strings.TrimSpace(in.MAC); v != "" {
 		m, err := net.ParseMAC(v)
 		if err != nil || len(m) != 6 {
-			return out, invalid("无效的 MAC 地址：%s", v)
+			return out, invalid("invalid MAC address: %s", "无效的 MAC 地址：%s", v)
 		}
 		if m[0]&1 == 1 {
-			return out, invalid("组播/广播 MAC 地址不能作为客户端：%s", v)
+			return out, invalid("a multicast or broadcast MAC address cannot be a client: %s", "组播/广播 MAC 地址不能作为客户端：%s", v)
 		}
 		if m.String() == "00:00:00:00:00:00" {
-			return out, invalid("无效的 MAC 地址：%s", v)
+			return out, invalid("invalid MAC address: %s", "无效的 MAC 地址：%s", v)
 		}
 		out.MAC = m.String()
 	}
 	if out.IPv6 == "" && out.MAC == "" {
-		return out, invalid("IPv6 地址和 MAC 地址至少填写一项")
+		return out, invalid("give an IPv6 address, a MAC address or both", "IPv6 地址和 MAC 地址至少填写一项")
 	}
 	note := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -283,7 +288,7 @@ func normalize(in Input) (Input, error) {
 		return r
 	}, strings.TrimSpace(in.Note))
 	if utf8.RuneCountInString(note) > maxNote {
-		return out, invalid("备注不能超过 %d 个字符", maxNote)
+		return out, invalid("the note cannot be longer than %d characters", "备注不能超过 %d 个字符", maxNote)
 	}
 	out.Note = note
 	return out, nil
@@ -305,14 +310,14 @@ func newID() string {
 func (s *Store) commit(next state) error {
 	if s.apply != nil {
 		if err := s.apply(policyOf(&next)); err != nil {
-			return fmt.Errorf("应用防火墙规则失败：%w", err)
+			return i18n.Errorf("applying the firewall rules failed: %v", "应用防火墙规则失败：%v", err)
 		}
 	}
 	if err := s.save(&next); err != nil {
 		if s.apply != nil {
 			_ = s.apply(policyOf(&s.st)) // restore what is on disk
 		}
-		return fmt.Errorf("保存配置失败：%w", err)
+		return i18n.Errorf("saving the whitelist failed: %v", "保存配置失败：%v", err)
 	}
 	s.st = next
 	s.version++
@@ -335,7 +340,7 @@ func (s *Store) clone() state {
 	return n
 }
 
-func (s *Store) audit(st *state, a Actor, action, detail string) {
+func (s *Store) audit(st *state, a Actor, action string, detail i18n.Text) {
 	if action == ActionLoginFail {
 		n, oldest := 0, -1
 		for i, e := range st.Audit {
@@ -350,13 +355,18 @@ func (s *Store) audit(st *state, a Actor, action, detail string) {
 			st.Audit = append(st.Audit[:oldest:oldest], st.Audit[oldest+1:]...)
 		}
 	}
-	st.Audit = append(st.Audit, AuditEntry{Time: s.now().UTC(), User: ActorName(a.User), Remote: ActorName(a.Remote), Action: action, Detail: detail})
+	e := AuditEntry{Time: s.now().UTC(), User: ActorName(a.User), Remote: ActorName(a.Remote), Action: action, Detail: detail.EN}
+	if detail.ZH != detail.EN {
+		e.DetailZH = detail.ZH
+	}
+	st.Audit = append(st.Audit, e)
 	if len(st.Audit) > maxAudit {
 		st.Audit = append([]AuditEntry(nil), st.Audit[len(st.Audit)-maxAudit:]...)
 	}
 }
 
-func describe(e Entry) string {
+// describe names a rule in the audit log.
+func describe(e Entry) i18n.Text {
 	var parts []string
 	if e.IPv6 != "" {
 		parts = append(parts, "IPv6 "+e.IPv6)
@@ -364,12 +374,13 @@ func describe(e Entry) string {
 	if e.MAC != "" {
 		parts = append(parts, "MAC "+e.MAC)
 	}
-	d := strings.Join(parts, " + ")
+	d := i18n.Text{EN: strings.Join(parts, " + ")}
+	d.ZH = d.EN
 	if e.Note != "" {
-		d += "（" + e.Note + "）"
+		d = i18n.T("%s (%s)", "%s（%s）", d, e.Note)
 	}
 	if !e.Enabled {
-		d += " [停用]"
+		d = i18n.T("%s [disabled]", "%s [停用]", d)
 	}
 	return d
 }
@@ -413,7 +424,7 @@ func (s *Store) AuditLog() []AuditEntry {
 // rule are skipped and reported in skipped.
 func (s *Store) Add(ins []Input, a Actor) (added []Entry, skipped []Input, err error) {
 	if len(ins) == 0 {
-		return nil, nil, invalid("没有要添加的规则")
+		return nil, nil, invalid("no rules to add", "没有要添加的规则")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -436,7 +447,7 @@ func (s *Store) Add(ins []Input, a Actor) (added []Entry, skipped []Input, err e
 		added = append(added, e)
 	}
 	if len(next.Entries) > MaxEntries {
-		return nil, nil, invalid("白名单最多 %d 条规则", MaxEntries)
+		return nil, nil, invalid("the whitelist can have at most %d rules", "白名单最多 %d 条规则", MaxEntries)
 	}
 	if len(added) == 0 {
 		return nil, skipped, nil
@@ -444,7 +455,7 @@ func (s *Store) Add(ins []Input, a Actor) (added []Entry, skipped []Input, err e
 	if len(added) == 1 {
 		s.audit(&next, a, "whitelist.add", describe(added[0]))
 	} else {
-		s.audit(&next, a, "whitelist.import", fmt.Sprintf("批量导入 %d 条规则", len(added)))
+		s.audit(&next, a, "whitelist.import", i18n.T("imported %d rules", "批量导入 %d 条规则", len(added)))
 	}
 	if err := s.commit(next); err != nil {
 		return nil, nil, err
@@ -472,7 +483,7 @@ func (s *Store) Update(id string, in Input, a Actor) (Entry, error) {
 		return Entry{}, err
 	}
 	if d := findDup(next.Entries, n, id); d != nil {
-		return Entry{}, invalid("已存在相同的规则（%s）", describe(*d))
+		return Entry{}, invalid("the same rule exists already (%s)", "已存在相同的规则（%s）", describe(*d))
 	}
 	old := next.Entries[idx]
 	e := old
@@ -482,7 +493,7 @@ func (s *Store) Update(id string, in Input, a Actor) (Entry, error) {
 	}
 	e.UpdatedAt = s.now().UTC()
 	next.Entries[idx] = e
-	s.audit(&next, a, "whitelist.update", describe(old)+" → "+describe(e))
+	s.audit(&next, a, "whitelist.update", i18n.T("%s → %s", "%s → %s", describe(old), describe(e)))
 	if err := s.commit(next); err != nil {
 		return Entry{}, err
 	}
@@ -514,16 +525,16 @@ func (s *Store) SetACLEnabled(enabled bool, a Actor) error {
 	next := s.clone()
 	next.ACLEnabled = enabled
 	if enabled {
-		s.audit(&next, a, "acl.enable", "启用白名单访问控制")
+		s.audit(&next, a, "acl.enable", i18n.T("whitelist enforcement switched on", "启用白名单访问控制"))
 	} else {
-		s.audit(&next, a, "acl.disable", "关闭白名单访问控制（所有客户端均可使用网关）")
+		s.audit(&next, a, "acl.disable", i18n.T("whitelist enforcement switched off (all clients can use the gateway)", "关闭白名单访问控制（所有客户端均可使用网关）"))
 	}
 	return s.commit(next)
 }
 
 // Record appends an audit entry that does not change the whitelist (for
 // example a login).
-func (s *Store) Record(a Actor, action, detail string) {
+func (s *Store) Record(a Actor, action string, detail i18n.Text) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.clone()

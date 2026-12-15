@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/polyahub/gate64/internal/auth"
+	"github.com/polyahub/gate64/internal/i18n"
 	"github.com/polyahub/gate64/internal/store"
 )
 
@@ -131,7 +132,7 @@ func New(opt Options) *Server {
 	s.mux.HandleFunc("PUT /api/settings", s.authed(s.handleSettings))
 	s.mux.HandleFunc("GET /api/audit", s.authed(s.handleAudit))
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusNotFound, "接口不存在")
+		writeError(w, r, http.StatusNotFound, i18n.T("no such API", "接口不存在"))
 	})
 	return s
 }
@@ -150,7 +151,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Set("Cache-Control", "no-store")
 	}
 	if !s.hostAllowed(r.Host) {
-		writeError(w, http.StatusMisdirectedRequest, "不接受这个主机名：请用 IP 地址访问，或者把它加入配置项 admin_hostnames")
+		writeError(w, r, http.StatusMisdirectedRequest, i18n.T("this host name is not accepted: use an IP address, or add the name to the setting admin_hostnames", "不接受这个主机名：请用 IP 地址访问，或者把它加入配置项 admin_hostnames"))
 		return
 	}
 	s.mux.ServeHTTP(w, r)
@@ -208,20 +209,21 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]string{"error": msg})
+// writeError answers with msg, in the language the request asks for.
+func writeError(w http.ResponseWriter, r *http.Request, code int, msg i18n.Text) {
+	writeJSON(w, code, map[string]string{"error": msg.In(i18n.FromRequest(r))})
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	ct := r.Header.Get("Content-Type")
 	if !strings.HasPrefix(ct, "application/json") {
-		writeError(w, http.StatusUnsupportedMediaType, "请求必须是 JSON")
+		writeError(w, r, http.StatusUnsupportedMediaType, i18n.T("the request must be JSON", "请求必须是 JSON"))
 		return false
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+		writeError(w, r, http.StatusBadRequest, i18n.T("malformed request", "请求格式错误"))
 		return false
 	}
 	return true
@@ -248,16 +250,16 @@ func (s *Server) actor(r *http.Request, sess *session) store.Actor {
 }
 
 // storeError maps store errors to HTTP responses.
-func (s *Server) storeError(w http.ResponseWriter, err error) {
+func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 	var ve *store.ValidationError
 	switch {
 	case errors.As(err, &ve):
-		writeError(w, http.StatusBadRequest, ve.Msg)
+		writeError(w, r, http.StatusBadRequest, ve.Msg)
 	case errors.Is(err, store.ErrNotFound):
-		writeError(w, http.StatusNotFound, err.Error())
+		writeError(w, r, http.StatusNotFound, i18n.TextOf(err))
 	default:
 		s.log.Error("whitelist change failed", "err", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, r, http.StatusInternalServerError, i18n.TextOf(err))
 	}
 }
 
@@ -291,13 +293,13 @@ func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *session)) ht
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess := s.lookup(r)
 		if sess == nil {
-			writeError(w, http.StatusUnauthorized, "未登录或会话已过期")
+			writeError(w, r, http.StatusUnauthorized, i18n.T("not signed in, or the session has expired", "未登录或会话已过期"))
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			tok := r.Header.Get("X-CSRF-Token")
 			if subtle.ConstantTimeCompare([]byte(tok), []byte(sess.csrf)) != 1 {
-				writeError(w, http.StatusForbidden, "CSRF 校验失败，请刷新页面后重试")
+				writeError(w, r, http.StatusForbidden, i18n.T("the CSRF check failed: reload the page and try again", "CSRF 校验失败，请刷新页面后重试"))
 				return
 			}
 		}
@@ -337,7 +339,7 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, user, pw 
 	s.mu.Lock()
 	if s.checking[key] {
 		s.mu.Unlock()
-		writeError(w, http.StatusTooManyRequests, "上一次登录还在校验，请稍后再试")
+		writeError(w, r, http.StatusTooManyRequests, i18n.T("the previous login is still being checked: try again in a moment", "上一次登录还在校验，请稍后再试"))
 		return false, true
 	}
 	s.checking[key] = true
@@ -353,14 +355,14 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, user, pw 
 	case <-r.Context().Done():
 		return false, true
 	case <-time.After(10 * time.Second):
-		writeError(w, http.StatusServiceUnavailable, "服务器繁忙，请稍后再试")
+		writeError(w, r, http.StatusServiceUnavailable, i18n.T("the server is busy: try again in a moment", "服务器繁忙，请稍后再试"))
 		return false, true
 	}
 	// Checked again after waiting, so parallel attempts cannot exceed the
 	// limit.
 	if wait := s.loginBlocked(key); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "失败次数过多，请稍后再试")
+		writeError(w, r, http.StatusTooManyRequests, i18n.T("too many failures: try again later", "失败次数过多，请稍后再试"))
 		return false, true
 	}
 	if !s.opt.Admin.Verify(user, pw) {
@@ -436,7 +438,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := remoteIP(r)
 	if wait := s.loginBlocked(clientKey(r)); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
+		writeError(w, r, http.StatusTooManyRequests, i18n.T("too many failed logins: try again later", "登录失败次数过多，请稍后再试"))
 		return
 	}
 	var req struct {
@@ -452,20 +454,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		s.log.Warn("admin login failed", "user", store.ActorName(req.Username), "remote", ip)
-		s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLoginFail, "登录失败")
-		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
+		s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLoginFail, i18n.Text{})
+		writeError(w, r, http.StatusUnauthorized, i18n.T("wrong user name or password", "用户名或密码错误"))
 		return
 	}
 	sess := s.newSession(w, r, req.Username)
 	s.log.Info("admin login", "user", req.Username, "remote", ip)
-	s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLogin, "登录成功")
+	s.opt.Store.Record(store.Actor{User: req.Username, Remote: ip}, store.ActionLogin, i18n.Text{})
 	writeJSON(w, http.StatusOK, s.sessionInfo(sess))
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	sess := s.lookup(r)
 	if sess == nil {
-		writeError(w, http.StatusUnauthorized, "未登录或会话已过期")
+		writeError(w, r, http.StatusUnauthorized, i18n.T("not signed in, or the session has expired", "未登录或会话已过期"))
 		return
 	}
 	writeJSON(w, http.StatusOK, s.sessionInfo(sess))
@@ -491,7 +493,7 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request, sess *se
 	}
 	ip := remoteIP(r)
 	if wait := s.loginBlocked(ip); wait > 0 {
-		writeError(w, http.StatusTooManyRequests, "失败次数过多，请稍后再试")
+		writeError(w, r, http.StatusTooManyRequests, i18n.T("too many failures: try again later", "失败次数过多，请稍后再试"))
 		return
 	}
 	ok, refused := s.checkPassword(w, r, sess.user, req.Current)
@@ -499,26 +501,26 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request, sess *se
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusBadRequest, "当前密码不正确")
+		writeError(w, r, http.StatusBadRequest, i18n.T("the current password is wrong", "当前密码不正确"))
 		return
 	}
 	if req.New == req.Current {
-		writeError(w, http.StatusBadRequest, "新密码不能与当前密码相同")
+		writeError(w, r, http.StatusBadRequest, i18n.T("the new password must differ from the current one", "新密码不能与当前密码相同"))
 		return
 	}
 	if err := auth.ValidatePassword(req.New); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, r, http.StatusBadRequest, i18n.TextOf(err))
 		return
 	}
 	if err := s.opt.Admin.Set(sess.user, req.New); err != nil {
 		s.log.Error("password change failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "保存密码失败")
+		writeError(w, r, http.StatusInternalServerError, i18n.T("saving the password failed", "保存密码失败"))
 		return
 	}
 	if s.opt.InitialPasswordFile != "" {
 		_ = os.Remove(s.opt.InitialPasswordFile)
 	}
-	s.opt.Store.Record(s.actor(r, sess), "password.change", "修改管理员密码")
+	s.opt.Store.Record(s.actor(r, sess), "password.change", i18n.Text{})
 	s.log.Info("admin password changed", "user", sess.user, "remote", ip)
 	// All sessions, including this one, are now invalid; start a new one.
 	s.mu.Lock()
@@ -529,7 +531,11 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request, sess *se
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ *session) {
-	writeJSON(w, http.StatusOK, s.opt.Backend.Status())
+	st := s.opt.Backend.Status()
+	if st.Firewall.Msg != (i18n.Text{}) {
+		st.Firewall.Error = st.Firewall.Msg.In(i18n.FromRequest(r))
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleMappings(w http.ResponseWriter, r *http.Request, _ *session) {
@@ -543,22 +549,28 @@ func (s *Server) handleMappings(w http.ResponseWriter, r *http.Request, _ *sessi
 func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request, sess *session) {
 	a, err := netip.ParseAddr(r.PathValue("ipv6"))
 	if err != nil || !a.Is6() || a.Zone() != "" {
-		writeError(w, http.StatusBadRequest, "无效的 IPv6 地址")
+		writeError(w, r, http.StatusBadRequest, i18n.T("invalid IPv6 address", "无效的 IPv6 地址"))
 		return
 	}
 	res := s.opt.Backend.ReleaseMappings([]netip.Addr{a}, false)
+	res.Warning = res.WarningMsg.In(i18n.FromRequest(r))
 	if res.Released == 0 {
-		writeError(w, http.StatusNotFound, "这个客户端没有地址映射")
+		writeError(w, r, http.StatusNotFound, i18n.T("this client has no address mapping", "这个客户端没有地址映射"))
 		return
 	}
-	s.opt.Store.Record(s.actor(r, sess), "mapping.release", "释放 "+a.String()+" 的地址映射")
+	s.opt.Store.Record(s.actor(r, sess), "mapping.release", i18n.T("released the address mapping of %s", "释放 %s 的地址映射", a))
 	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleReleaseRevoked(w http.ResponseWriter, r *http.Request, sess *session) {
 	res := s.opt.Backend.ReleaseMappings(nil, true)
+	res.Warning = res.WarningMsg.In(i18n.FromRequest(r))
 	if res.Released > 0 {
-		s.opt.Store.Record(s.actor(r, sess), "mapping.release_revoked", "释放 "+strconv.Itoa(res.Released)+" 个已撤销的地址映射")
+		detail := i18n.T("released %d revoked address mappings", "释放 %d 个已撤销的地址映射", res.Released)
+		if res.Released == 1 {
+			detail = i18n.T("released 1 revoked address mapping", "释放 1 个已撤销的地址映射")
+		}
+		s.opt.Store.Record(s.actor(r, sess), "mapping.release_revoked", detail)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -566,7 +578,7 @@ func (s *Server) handleReleaseRevoked(w http.ResponseWriter, r *http.Request, se
 func (s *Server) handleDenied(w http.ResponseWriter, r *http.Request, _ *session) {
 	d, err := s.opt.Backend.Denied()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取被拒绝客户端失败："+err.Error())
+		writeError(w, r, http.StatusInternalServerError, i18n.T("reading the refused clients failed: %v", "读取被拒绝客户端失败：%v", err))
 		return
 	}
 	if d == nil {
@@ -601,11 +613,11 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request, sess *session
 	}
 	added, skipped, err := s.opt.Store.Add([]store.Input{in}, s.actor(r, sess))
 	if err != nil {
-		s.storeError(w, err)
+		s.storeError(w, r, err)
 		return
 	}
 	if len(added) == 0 && len(skipped) > 0 {
-		writeError(w, http.StatusConflict, "已存在相同的规则")
+		writeError(w, r, http.StatusConflict, i18n.T("the same rule exists already", "已存在相同的规则"))
 		return
 	}
 	writeJSON(w, http.StatusCreated, view(added[0]))
@@ -614,9 +626,9 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request, sess *session
 // ParseImport parses the bulk import format: one rule per line, made of an
 // IPv6 address or prefix and/or a MAC address, optionally followed by
 // "# note". Empty lines and lines starting with '#' are ignored.
-func ParseImport(text string) ([]store.Input, []string) {
+func ParseImport(text string) ([]store.Input, []i18n.Text) {
 	var ins []store.Input
-	var errs []string
+	var errs []i18n.Text
 	for i, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -627,28 +639,33 @@ func ParseImport(text string) ([]store.Input, []string) {
 			line, note = strings.TrimSpace(line[:k]), strings.TrimSpace(line[k+1:])
 		}
 		var in store.Input
-		bad := ""
+		var bad i18n.Text
 		for _, tok := range strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' || r == ';' }) {
 			if m, err := net.ParseMAC(tok); err == nil && len(m) == 6 {
 				if in.MAC != "" {
-					bad = "一行只能有一个 MAC 地址"
+					bad = i18n.T("only one MAC address per line", "一行只能有一个 MAC 地址")
 				}
 				in.MAC = tok
 				continue
 			}
 			if in.IPv6 != "" {
-				bad = "一行只能有一个 IPv6 地址或前缀"
+				bad = i18n.T("only one IPv6 address or prefix per line", "一行只能有一个 IPv6 地址或前缀")
 			}
 			in.IPv6 = tok
 		}
 		in.Note = note
-		if bad == "" {
+		if bad.EN == "" {
 			if _, err := store.Normalize(in); err != nil {
-				bad = err.Error()
+				var ve *store.ValidationError
+				if errors.As(err, &ve) {
+					bad = ve.Msg
+				} else {
+					bad = i18n.TextOf(err)
+				}
 			}
 		}
-		if bad != "" {
-			errs = append(errs, "第 "+strconv.Itoa(i+1)+" 行："+bad)
+		if bad.EN != "" {
+			errs = append(errs, i18n.T("line %d: %s", "第 %d 行：%s", i+1, bad))
 			continue
 		}
 		ins = append(ins, in)
@@ -665,16 +682,22 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, sess *sess
 	}
 	ins, errs := ParseImport(req.Text)
 	if len(errs) > 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "导入内容有误，未导入任何规则", "details": errs})
+		lang := i18n.FromRequest(r)
+		details := make([]string, len(errs))
+		for i, e := range errs {
+			details[i] = e.In(lang)
+		}
+		msg := i18n.T("the import has errors; no rule was imported", "导入内容有误，未导入任何规则")
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg.In(lang), "details": details})
 		return
 	}
 	if len(ins) == 0 {
-		writeError(w, http.StatusBadRequest, "没有找到可导入的规则")
+		writeError(w, r, http.StatusBadRequest, i18n.T("found no rules to import", "没有找到可导入的规则"))
 		return
 	}
 	added, skipped, err := s.opt.Store.Add(ins, s.actor(r, sess))
 	if err != nil {
-		s.storeError(w, err)
+		s.storeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"added": len(added), "skipped": len(skipped)})
@@ -687,7 +710,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request, sess *sess
 	}
 	e, err := s.opt.Store.Update(r.PathValue("id"), in, s.actor(r, sess))
 	if err != nil {
-		s.storeError(w, err)
+		s.storeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, view(e))
@@ -695,7 +718,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request, sess *sess
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, sess *session) {
 	if err := s.opt.Store.Delete(r.PathValue("id"), s.actor(r, sess)); err != nil {
-		s.storeError(w, err)
+		s.storeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -709,11 +732,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request, sess *se
 		return
 	}
 	if req.ACLEnabled == nil {
-		writeError(w, http.StatusBadRequest, "缺少 acl_enabled")
+		writeError(w, r, http.StatusBadRequest, i18n.T("acl_enabled is missing", "缺少 acl_enabled"))
 		return
 	}
 	if err := s.opt.Store.SetACLEnabled(*req.ACLEnabled, s.actor(r, sess)); err != nil {
-		s.storeError(w, err)
+		s.storeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"acl_enabled": *req.ACLEnabled})

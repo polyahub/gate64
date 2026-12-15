@@ -26,6 +26,7 @@ import (
 	"github.com/polyahub/gate64/internal/auth"
 	"github.com/polyahub/gate64/internal/config"
 	"github.com/polyahub/gate64/internal/gateway"
+	"github.com/polyahub/gate64/internal/i18n"
 	"github.com/polyahub/gate64/internal/version"
 )
 
@@ -71,7 +72,8 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gate64:", err)
+		// Messages meant for administrators come in both languages.
+		fmt.Fprintln(os.Stderr, "gate64:", i18n.TextOf(err).Both())
 		os.Exit(1)
 	}
 }
@@ -145,24 +147,24 @@ func cmdPasswd(args []string) error {
 			name = c.Username
 		}
 	}
-	pw, err := readPassword("新密码 / New password: ")
+	pw, err := readPassword("New password / 新密码: ")
 	if err != nil {
 		return err
 	}
 	if term(os.Stdin) {
-		again, err := readPassword("再次输入 / Repeat: ")
+		again, err := readPassword("Repeat / 再次输入: ")
 		if err != nil {
 			return err
 		}
 		if again != pw {
-			return errors.New("两次输入的密码不一致 / passwords do not match")
+			return i18n.Errorf("the passwords do not match", "两次输入的密码不一致")
 		}
 	}
 	if err := a.Set(name, pw); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Join(cfg.StateDir, gateway.InitialPasswordFile))
-	fmt.Printf("管理员 %s 的密码已更新，已登录的会话将失效。\nPassword of %s updated; existing sessions are signed out.\n", name, name)
+	fmt.Printf("Password of %s updated; existing sessions are signed out.\n管理员 %s 的密码已更新，已登录的会话将失效。\n", name, name)
 	return nil
 }
 

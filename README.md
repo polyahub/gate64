@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-gate64 is a NAT64 gateway for Linux: IPv6-only virtual machines reach IPv4 networks through it. It comes with a web admin backend (in Chinese), where administrators control which VMs may use the gateway with a whitelist of IPv6 addresses and MAC addresses.
+gate64 is a NAT64 gateway for Linux: IPv6-only virtual machines reach IPv4 networks through it. It comes with a web admin backend, in English or Chinese, where administrators control which VMs may use the gateway with a whitelist of IPv6 addresses and MAC addresses.
 
 ```
 IPv6-only VM                                              gate64 gateway                   IPv4 network
@@ -15,7 +15,7 @@ IPv6-only VM                                              gate64 gateway        
 - **Address sharing**: each IPv6 client address gets an IPv4 address from an address pool, which the kernel's nftables then masquerades as the gateway's outgoing address, so all VMs share the gateway's IPv4 address.
 - **Pool protection**: the rate at which each MAC address adds new source addresses, and the number of pool addresses each /64 can hold, are limited; a mapping that never received a reply can be reclaimed after 15 idle minutes; mappings can be released by hand in the admin backend. A VM that keeps changing its source address cannot use up the pool.
 - **Whitelist**: three kinds of rules: IPv6 address or prefix, MAC address, and IPv6+MAC binding. The rules are enforced in the kernel firewall; when a rule is deleted, the established connections of the VMs it admitted are cut at once.
-- **Admin backend**: overview and statistics, whitelist management (add, bulk import, edit, enable/disable, search), refused clients (allowed with one click), address mappings, audit log, password change.
+- **Admin backend**: overview and statistics, whitelist management (add, bulk import, edit, enable/disable, search), refused clients (allowed with one click), address mappings, audit log, password change. It is in English, with a button to switch to Chinese.
 - **DNS64** (optional): AAAA records are synthesized for names that only have IPv4 addresses, so the software on the VMs needs no change.
 - **Secure defaults**: the admin backend only listens on the gateway itself by default; a random admin password is generated on first start; through the gateway, VMs cannot reach loopback, link-local (including the cloud metadata address 169.254.169.254) and multicast addresses, and by default neither private IPv4 addresses nor the gateway itself.
 - Only the Go standard library is used, with no third-party dependencies; the build is a single static binary.
@@ -94,11 +94,11 @@ By default the admin backend only listens on `127.0.0.1:8064` on the gateway its
 ssh -L 8064:127.0.0.1:8064 user@gateway
 ```
 
-Then open <http://127.0.0.1:8064/> in a browser, sign in with `admin` and the initial password, and change the password when asked (the initial password file is deleted once the password has been changed).
+Then open <http://127.0.0.1:8064/> in a browser, sign in with `admin` and the initial password, and change the password when asked (the initial password file is deleted once the password has been changed). The admin backend is in English; the 中文 button at the top right switches it to Chinese, and the browser remembers the choice.
 
 ### 3. Add whitelist rules
 
-**With an empty whitelist, the gateway refuses every VM.** On the Whitelist page (白名单), add the VM's IPv6 address (such as `2001:db8:1::10`, or the whole subnet `2001:db8:1::/64`) or its MAC address (such as `52:54:00:12:34:56`). You can also let the VM try once, then allow it with one click in the refused list on the Clients page (客户端).
+**With an empty whitelist, the gateway refuses every VM.** On the Whitelist page, add the VM's IPv6 address (such as `2001:db8:1::10`, or the whole subnet `2001:db8:1::/64`) or its MAC address (such as `52:54:00:12:34:56`). You can also let the VM try once, then allow it with one click in the refused list on the Clients page.
 
 ### 4. Configure the VM
 
@@ -153,7 +153,7 @@ Notes:
 - When the whitelist is empty, or all its rules are disabled, every VM is refused, and the admin backend shows a warning.
 - MAC and binding rules only work for VMs on the same layer-2 network as the gateway: a packet forwarded by a router carries the router's MAC as its source. Use IPv6 rules for those VMs.
 - When a rule is deleted or disabled, the established connections of the VMs it admitted are cut at once. Their pool addresses are kept for now (the kernel may still track their connections) and reclaimed once they have been idle long enough; they can also be released by hand on the Clients page.
-- A VM admitted by a MAC or binding rule can choose its own source IPv6 addresses, and each source address takes a pool address: each MAC can add at most 64 new source addresses per hour (`new_sources_per_mac`). Packets over the limit are dropped and counted on the Overview page (概览).
+- A VM admitted by a MAC or binding rule can choose its own source IPv6 addresses, and each source address takes a pool address: each MAC can add at most 64 new source addresses per hour (`new_sources_per_mac`). Packets over the limit are dropped and counted on the Overview page.
 - The clients of one /64 can hold at most half of the pool together (`max_mappings_per_64`). When several subnets share the gateway, you can lower it.
 - The whitelist applies to DNS64 too: VMs that are not whitelisted cannot use the gateway's DNS64 either. Queries from the gateway itself are not restricted.
 - The Clients page lists the VMs refused in the last hour (the source IPv6 address and MAC address the gateway saw), and allows their IPv6 address, their MAC address or both bound together with one click. For VMs behind a router, the router's MAC is shown: allow those VMs by IPv6 address, since allowing the MAC admits every host behind that router.
@@ -192,6 +192,8 @@ curl -s -b cookie.txt -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/js
 | `GET /api/status`, `/api/denied`, `/api/mappings`, `/api/audit` | status, refused clients, address mappings, audit log |
 | `DELETE /api/mappings/{ipv6}` | release the address mapping of one client |
 | `POST /api/mappings/release-revoked` | release all revoked address mappings |
+
+Error messages are in English; requests with the header `Accept-Language: zh-CN` get them in Chinese.
 
 ## Configuration
 
@@ -256,7 +258,7 @@ After changing the configuration or upgrading gate64, first run `sudo gate64 che
 
 **A VM cannot get through**
 
-1. If the whitelist drop counter (白名单拦截) on the Overview page is growing, or the VM appears on the Clients page, the whitelist refused it: add a rule.
+1. If the Whitelist drops counter on the Overview page is growing, or the VM appears on the Clients page, the whitelist refused it: add a rule.
 2. On the VM, run `ip -6 route get 64:ff9b::223.5.5.5` and check that the next hop is the gateway.
 3. On the gateway, run `sudo nft list table inet gate64` and `ip -6 route show dev nat64` to check that the rules and routes are there. The Overview page also lists why the translator dropped packets.
 
@@ -266,7 +268,7 @@ The address pool (`pool4`), the NAT64 prefix, or an `ipv6_addr` outside the NAT6
 
 **A new VM gets "address unreachable"**
 
-It did not get a pool address. Look at the drop reasons on the Overview page: `IPv4 地址池已满` (the IPv4 pool is full) means that the pool is used up: release revoked mappings on the Clients page, or make `pool4` larger. `该 /64 网段占用的池地址已达上限` (the /64 holds its maximum of pool addresses) means that this subnet reached `max_mappings_per_64`. If the Overview page notes, under the whitelist drops, that packets were dropped because a MAC added new source addresses too fast, the VM went over `new_sources_per_mac`.
+It did not get a pool address. Look at the drop reasons on the Overview page: “IPv4 pool exhausted” means that the pool is used up: release revoked mappings on the Clients page, or make `pool4` larger. “The /64 holds its maximum of pool addresses” means that this subnet reached `max_mappings_per_64`. If the Overview page notes, under the whitelist drops, that packets were dropped because a MAC added new source addresses too fast, the VM went over `new_sources_per_mac`.
 
 **Docker runs on the gateway too**
 

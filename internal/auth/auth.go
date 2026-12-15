@@ -15,7 +15,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/polyahub/gate64/internal/fsutil"
+	"github.com/polyahub/gate64/internal/i18n"
 )
 
 const (
@@ -76,10 +76,10 @@ func VerifyPassword(hash, pw string) bool {
 func ValidatePassword(pw string) error {
 	n := utf8.RuneCountInString(pw)
 	if n < 8 {
-		return errors.New("密码至少需要 8 个字符")
+		return i18n.Errorf("the password needs at least 8 characters", "密码至少需要 8 个字符")
 	}
 	if n > 128 {
-		return errors.New("密码不能超过 128 个字符")
+		return i18n.Errorf("the password cannot be longer than 128 characters", "密码不能超过 128 个字符")
 	}
 	return nil
 }
@@ -87,11 +87,11 @@ func ValidatePassword(pw string) error {
 // ValidateUsername checks the administrator name.
 func ValidateUsername(u string) error {
 	if u == "" || len(u) > 64 {
-		return errors.New("用户名长度应为 1-64 个字符")
+		return i18n.Errorf("the user name needs 1 to 64 characters", "用户名长度应为 1-64 个字符")
 	}
 	for _, r := range u {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
-			return errors.New("用户名只能包含字母、数字、下划线、连字符和点")
+			return i18n.Errorf("the user name can only have letters, digits, underscores, hyphens and dots", "用户名只能包含字母、数字、下划线、连字符和点")
 		}
 	}
 	return nil
